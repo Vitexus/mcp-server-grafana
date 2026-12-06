@@ -3743,6 +3743,13 @@
             "description": "Interactive HTML viewer for Grafana panel images",
             "uri": "ui://mcp-grafana/panel-viewer.html"
           }
+        ],
+        "topics": [
+          "grafana",
+          "monitoring",
+          "dashboards",
+          "alerting",
+          "observability"
         ]
       }
     }

@@ -92,5 +92,24 @@
         }
       ]
     }
-  ]
+  ],
+  "_meta": {
+    "io.modelcontextprotocol.registry/publisher-provided": {
+      "cz.vitexsoftware.mcp": {
+        "uuid": "6afd319e-2bc6-4851-b862-7983c7634708",
+        "author": {
+          "name": "Vítězslav Dvořák",
+          "url": "https://github.com/VitexSoftware"
+        },
+        "tools": [],
+        "topics": [
+          "grafana",
+          "monitoring",
+          "dashboards",
+          "alerting",
+          "observability"
+        ]
+      }
+    }
+  }
 }
