@@ -15,5 +15,5 @@
   <url type="bugtracker">https://github.com/Vitexus/mcp-server-grafana/issues</url>
   <content_rating type="oars-1.1"/>
   <provides><binary>mcp-server-grafana</binary></provides>
-  <releases><release version="2.3.0" date="2026-11-16"/></releases>
+  <releases><release version="2.10.0" date="2026-12-22"/><release version="2.3.0" date="2026-11-16"/></releases>
 </component>

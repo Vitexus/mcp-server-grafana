@@ -1,10 +1,10 @@
 #!/usr/bin/make -f
 
-# Upstream needs Go >= 1.26.x, which trixie only has in trixie-backports
-# (golang-1.26-go, see debian/Jenkinsfile). Never let go fetch another toolchain.
+# Upstream needs Go >= 1.27.5, which trixie only has in trixie-backports
+# (golang-1.27-go, see debian/Jenkinsfile). Never let go fetch another toolchain.
 export GOTOOLCHAIN := local
 export CGO_ENABLED := 0
-GO := /usr/lib/go-1.26/bin/go
+GO := /usr/lib/go-1.27/bin/go
 PKG := github.com/grafana/mcp-grafana/v2
 VERSION := $(shell dpkg-parsechangelog -SVersion | sed 's/-[^-]*$$//; s/~.*//')
 

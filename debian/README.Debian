@@ -2,8 +2,8 @@ mcp-server-grafana for Debian
 =============================
 
 Packaged build of the upstream grafana/mcp-grafana server (Apache-2.0).
-Fork: https://github.com/Vitexus/mcp-server-grafana (upstream base v2.3.0,
-synced 2026-11-16).
+Fork: https://github.com/Vitexus/mcp-server-grafana (upstream base v2.10.0,
+synced 2026-12-22).
 
 Installation
 ------------
@@ -46,7 +46,7 @@ yourself (GRAFANA_USAGE_STATS=enabled to opt in, =log to inspect the payload).
 Build
 -----
 
-Upstream requires Go 1.26. On trixie it is built with golang-1.26-go from
+Upstream requires Go 1.27.5 or newer. On trixie it is built with golang-1.27-go from
 trixie-backports (enabled in debian/Jenkinsfile); GOTOOLCHAIN=local prevents
 any toolchain download. Go modules are fetched from the Go module proxy while
 building.

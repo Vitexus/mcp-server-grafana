@@ -3,7 +3,7 @@ Section: utils
 Priority: optional
 Maintainer: Vítězslav Dvořák <info@vitexsoftware.cz>
 Build-Depends: debhelper-compat (= 13),
- golang-1.26-go (>= 1.26.10),
+ golang-1.27-go (>= 1.27.5),
 Standards-Version: 4.7.0
 Rules-Requires-Root: no
 Homepage: https://github.com/grafana/mcp-grafana

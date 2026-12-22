@@ -1,3 +1,12 @@
+mcp-server-grafana (2.10.0) unstable; urgency=medium
+
+  * Update to upstream grafana/mcp-grafana v2.10.0 plus 3 later commits
+    from upstream main (synced 2026-12-22).
+  * Build with golang-1.27-go (>= 1.27.5) from trixie-backports.
+  * Install the SVG package icon and the Grafana service logo.
+
+ -- Vítězslav Dvořák <info@vitexsoftware.cz>  Tue, 22 Dec 2026 12:00:00 +0100
+
 mcp-server-grafana (2.3.0) unstable; urgency=medium
 
   * Initial Debian packaging of upstream grafana/mcp-grafana v2.3.0

@@ -71,6 +71,207 @@
             "enabled",
             "log"
           ]
+        },
+        {
+          "description": "Path to a file containing the service account token",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false,
+          "name": "GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE"
+        },
+        {
+          "description": "Deprecated, use GRAFANA_SERVICE_ACCOUNT_TOKEN",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": true,
+          "name": "GRAFANA_API_KEY"
+        },
+        {
+          "description": "Path to a configuration file (tool selection)",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false,
+          "name": "GRAFANA_MCP_CONFIG"
+        },
+        {
+          "description": "Server name used in the MCP handshake and OpenTelemetry service.name",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false,
+          "name": "GRAFANA_MCP_SERVER_NAME"
+        },
+        {
+          "description": "Set to v2 to refuse creating new classic v1 dashboards on a Grafana that serves schema v2",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false,
+          "name": "GRAFANA_DASHBOARD_SCHEMA",
+          "choices": [
+            "v2"
+          ]
+        },
+        {
+          "description": "Maximum number of concurrent data source queries (nonnegative)",
+          "isRequired": false,
+          "format": "number",
+          "isSecret": false,
+          "name": "GRAFANA_DATASOURCE_MAX_CONCURRENT_QUERIES"
+        },
+        {
+          "description": "Let HTTP/SSE callers select the Grafana URL with X-Grafana-URL; restrict targets with GRAFANA_ALLOWED_URLS",
+          "isRequired": false,
+          "format": "boolean",
+          "isSecret": false,
+          "name": "GRAFANA_ALLOW_URL_OVERRIDE",
+          "default": "false"
+        },
+        {
+          "description": "Follow redirects to another origin; can expose Grafana credentials to the target",
+          "isRequired": false,
+          "format": "boolean",
+          "isSecret": false,
+          "name": "GRAFANA_ALLOW_CROSS_ORIGIN_REDIRECTS",
+          "default": "false"
+        },
+        {
+          "description": "Streamable HTTP only: every call must carry its own Grafana credential",
+          "isRequired": false,
+          "format": "boolean",
+          "isSecret": false,
+          "name": "GRAFANA_REQUIRE_USER_CREDENTIALS",
+          "default": "false"
+        },
+        {
+          "description": "Comma-separated forwarded headers identifying the user when user credentials are required",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false,
+          "name": "GRAFANA_USER_IDENTITY_HEADERS"
+        },
+        {
+          "description": "Log one line per tool call with the caller's Grafana user",
+          "isRequired": false,
+          "format": "boolean",
+          "isSecret": false,
+          "name": "GRAFANA_LOG_TOOL_CALLS",
+          "default": "false"
+        },
+        {
+          "description": "Hide tools the caller lacks the required Grafana actions for",
+          "isRequired": false,
+          "format": "boolean",
+          "isSecret": false,
+          "name": "GRAFANA_FILTER_TOOLS_BY_PERMISSIONS",
+          "default": "false"
+        },
+        {
+          "description": "URL that usage statistics are sent to",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false,
+          "name": "GRAFANA_USAGE_STATS_ENDPOINT"
+        },
+        {
+          "description": "Loki query cost guardrail mode",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false,
+          "name": "GRAFANA_LOKI_GUARDRAIL_MODE",
+          "default": "off",
+          "choices": [
+            "off",
+            "shadow",
+            "enforce"
+          ]
+        },
+        {
+          "description": "Maximum bytes one Loki log query may scan, 0 disables",
+          "isRequired": false,
+          "format": "number",
+          "isSecret": false,
+          "name": "GRAFANA_LOKI_GUARDRAIL_MAX_BYTES",
+          "default": "107374182400"
+        },
+        {
+          "description": "Maximum time range of one Loki query (Go duration), 0 disables",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false,
+          "name": "GRAFANA_LOKI_GUARDRAIL_MAX_RANGE",
+          "default": "24h"
+        },
+        {
+          "description": "What to do when a Loki query cannot be assessed",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false,
+          "name": "GRAFANA_LOKI_GUARDRAIL_ON_ESTIMATE_FAILURE",
+          "default": "allow",
+          "choices": [
+            "allow",
+            "block"
+          ]
+        },
+        {
+          "description": "Prometheus query guardrail mode",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false,
+          "name": "GRAFANA_PROMETHEUS_GUARDRAIL_MODE",
+          "default": "off",
+          "choices": [
+            "off",
+            "shadow",
+            "enforce"
+          ]
+        },
+        {
+          "description": "Require a positive label matcher beyond the metric name in every selector",
+          "isRequired": false,
+          "format": "boolean",
+          "isSecret": false,
+          "name": "GRAFANA_PROMETHEUS_GUARDRAIL_REQUIRE_SELECTIVE_LABELS",
+          "default": "false"
+        },
+        {
+          "description": "Maximum effective time range of a PromQL query (Go duration), 0 disables",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false,
+          "name": "GRAFANA_PROMETHEUS_GUARDRAIL_MAX_RANGE",
+          "default": "192h"
+        },
+        {
+          "description": "Maximum points per series of a range query, 0 disables",
+          "isRequired": false,
+          "format": "number",
+          "isSecret": false,
+          "name": "GRAFANA_PROMETHEUS_GUARDRAIL_MAX_POINTS",
+          "default": "11000"
+        },
+        {
+          "description": "Require a scope label matcher for metrics above this series count, 0 disables",
+          "isRequired": false,
+          "format": "number",
+          "isSecret": false,
+          "name": "GRAFANA_PROMETHEUS_GUARDRAIL_MAX_METRIC_CARDINALITY",
+          "default": "0"
+        },
+        {
+          "description": "Lifetime of cached Prometheus cardinality snapshots (Go duration)",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false,
+          "name": "GRAFANA_PROMETHEUS_GUARDRAIL_CARDINALITY_CACHE_TTL",
+          "default": "10m"
+        },
+        {
+          "description": "Comma-separated labels that satisfy the cardinality policy",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false,
+          "name": "GRAFANA_PROMETHEUS_GUARDRAIL_CARDINALITY_SCOPE_LABELS",
+          "default": "job,instance,namespace,pod,service,cluster"
         }
       ]
     }
@@ -3728,6 +3929,297 @@
               "required": [
                 "repo",
                 "path"
+              ],
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "get_chart_options",
+            "description": "List the options of one chart: the paths that chart options and fieldConfig take. Look them up when needed.",
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "readOnlyHint": true,
+              "title": "Get chart options"
+            },
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "advanced": {
+                  "type": "boolean",
+                  "description": "Also list the advanced options.",
+                  "default": false
+                },
+                "type": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "A datasource chart type."
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "get_query_schema",
+            "description": "Describe the query object that a data source takes in /api/ds/query, for a data source whose query fields you do not know. Returns the fields, read from the plugin's own source or its backend where possible, and up to three queries for it from dashboards on this Grafana. A field the data source does not know usually gives empty results rather than an error.",
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "readOnlyHint": true,
+              "title": "Get query schema"
+            },
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "datasourceUid": {
+                  "type": "string",
+                  "description": "UID of the data source to query."
+                },
+                "type": {
+                  "type": "string",
+                  "description": "Optional name that an earlier result listed but did not show: a type or a query ID. Returns it in full."
+                }
+              },
+              "required": [
+                "datasourceUid"
+              ],
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "list_oncall_escalation_chains",
+            "description": "List Grafana OnCall escalation chains, optionally filtered by name. Returns each chain's ID, name and team ID. If a chain ID is provided, returns only that chain with its ordered escalation policies (wait, notify users, notify schedule, notify team, trigger webhook, repeat and so on). Supports pagination.",
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "readOnlyHint": true,
+              "title": "List OnCall escalation chains"
+            },
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "chainId": {
+                  "type": "string",
+                  "description": "The ID of the escalation chain to get details for. If provided, returns only that chain with its ordered escalation policies"
+                },
+                "name": {
+                  "type": "string",
+                  "description": "Filter escalation chains by name"
+                },
+                "page": {
+                  "type": "integer",
+                  "description": "The page number to return (1-based)"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "list_oncall_integrations",
+            "description": "List Grafana OnCall integrations, optionally filtered by name. Returns each integration's ID, name, type, team ID and the escalation chain ID of its default route. If an integration ID is provided, returns only that integration with all its routes in the order they are tried: the filtering term and its type, and the ID and name of the escalation chain each route sends alerts to. Supports pagination.",
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "readOnlyHint": true,
+              "title": "List OnCall integrations"
+            },
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "integrationId": {
+                  "type": "string",
+                  "description": "The ID of the integration to get details for. If provided, returns only that integration with all its routes"
+                },
+                "name": {
+                  "type": "string",
+                  "description": "Filter integrations by name"
+                },
+                "page": {
+                  "type": "integer",
+                  "description": "The page number to return (1-based)"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "list_oncall_outgoing_webhooks",
+            "description": "List Grafana OnCall outgoing webhooks, optionally filtered by name. Returns each webhook's ID, name, team ID, trigger type, whether it is enabled, and the IDs of the integrations and schedules it is limited to, if any. Target URLs, headers and credentials are never returned. Supports pagination.",
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "readOnlyHint": true,
+              "title": "List OnCall outgoing webhooks"
+            },
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "description": "Filter outgoing webhooks by name"
+                },
+                "page": {
+                  "type": "integer",
+                  "description": "The page number to return (1-based)"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "query_datasource",
+            "description": "Return Grafana datasource query values as frames, with field names, labels and samples, without opening a chart. Set maxDataPoints (default 20) or intervalMs in each query to control sampling.",
+            "annotations": {
+              "destructiveHint": true,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "readOnlyHint": false,
+              "title": "Query datasource values"
+            },
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "datasourceUid": {
+                  "type": "string",
+                  "description": "UID of the data source. All queries use this data source."
+                },
+                "from": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ],
+                  "description": "Start of the time range, in a format that /api/ds/query accepts, for example now-6h or epoch milliseconds. Defaults to now-1h."
+                },
+                "queries": {
+                  "items": {
+                    "type": "object"
+                  },
+                  "type": "array",
+                  "description": "The queries of /api/ds/query: a unique refId and the fields of the data source, for example expr and legendFormat for Prometheus."
+                },
+                "to": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ],
+                  "description": "End of the time range, in a format that /api/ds/query accepts, for example now or epoch milliseconds. Defaults to now."
+                }
+              },
+              "required": [
+                "datasourceUid",
+                "queries"
+              ],
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "query_tempo_exceptions",
+            "description": "Group exception messages on error spans by service, type and message, as the Traces Drilldown Exceptions tab does. Returns a markdown table with links. Counts are lower bounds when notes say so.",
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "readOnlyHint": true,
+              "title": "Query Tempo exceptions"
+            },
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "datasourceUid": {
+                  "type": "string",
+                  "description": "UID of the tempo datasource to query. Omit to use the only or default Tempo datasource"
+                },
+                "end": {
+                  "type": "string",
+                  "description": "End time in RFC3339. Default: now."
+                },
+                "limit": {
+                  "type": "integer",
+                  "description": "Traces to sample (1 to 300)",
+                  "default": 300
+                },
+                "query": {
+                  "type": "string",
+                  "description": "TraceQL spanset such as { resource.service.name = \"checkout\" }. Omit for all services. Pipelines are rejected."
+                },
+                "start": {
+                  "type": "string",
+                  "description": "Start time in RFC3339. Default: 1 hour ago."
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "save_chart",
+            "description": "Save a chart of the Grafana App to a Grafana dashboard or notebook as a new panel.",
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": false,
+              "openWorldHint": false,
+              "readOnlyHint": false,
+              "title": "Save a chart to a dashboard or notebook"
+            },
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "chart": {
+                  "properties": {
+                    "type": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "The chart type."
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "type"
+                  ]
+                },
+                "dashboardUid": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "UID of the dashboard that gets the panel. Not with title."
+                },
+                "folderUid": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Optional UID of the folder of the new dashboard. With none, the root folder. Needs title."
+                },
+                "notebookTitle": {
+                  "type": "string",
+                  "pattern": "\\S",
+                  "description": "Title of a new notebook that gets the chart. Not with another target."
+                },
+                "notebookUid": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "UID of the notebook that gets the chart at its end. Not with another target."
+                },
+                "title": {
+                  "type": "string",
+                  "pattern": "\\S",
+                  "description": "Title of a new dashboard that gets the panel. Not with dashboardUid."
+                }
+              },
+              "required": [
+                "chart"
               ],
               "additionalProperties": false
             }

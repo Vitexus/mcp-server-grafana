@@ -5,7 +5,7 @@
 // workspace), plus an architecture axis: every distro is built on every architecture
 // of the package. node(architecture) relies on the platformlabeler plugin labels.
 
-// Trixie only: Build-Depends golang-1.26-go (upstream needs Go >= 1.26.x) is
+// Trixie only: Build-Depends golang-1.27-go (upstream needs Go >= 1.27.5) is
 // available just from trixie-backports, enabled below before the build.
 String[] distributions = [
 			'debian:trixie',
@@ -315,7 +315,7 @@ distributions.each { distro ->
                                 withEnv(["BUILDVER=${buildVer}"]) {
                                     sh 'dch -b -v "$BUILDVER" "$BUILD_TAG"'
                                 }
-                                // golang-1.26 (Build-Depends) exists in trixie-backports only. Backports are
+                                // golang-1.27 (Build-Depends) exists in trixie-backports only. Backports are
                                 // NotAutomatic (pin 100): packages are taken from there only when no other
                                 // suite provides them, so nothing else in the build image is upgraded.
                                 if (distroCode == 'trixie') {

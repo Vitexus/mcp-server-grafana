@@ -53,7 +53,7 @@ distributions.each { distro ->
                 stage('Build ' + distroName) {
                     buildImage.inside('--init') {
                         sh 'dch -b -v ' + buildVer  + ' "' + env.BUILD_TAG  + '"'
-                        // golang-1.26 (Build-Depends) exists in trixie-backports only (NotAutomatic, pin 100).
+                        // golang-1.27 (Build-Depends) exists in trixie-backports only (NotAutomatic, pin 100).
                         sh '''echo "deb http://deb.debian.org/debian trixie-backports main" | sudo tee /etc/apt/sources.list.d/trixie-backports.list'''
                         sh 'sudo apt-get update --allow-releaseinfo-change'
                         sh 'sudo chown -R jenkins:jenkins . ..'
