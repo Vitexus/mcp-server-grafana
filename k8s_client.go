@@ -109,11 +109,14 @@ func (c *KubernetesClient) Discover(ctx context.Context) (*ResourceRegistry, err
 }
 
 // validatePathSegment checks that a user-supplied path segment (namespace or
-// resource name) does not contain path separators, which could lead to path
-// traversal.
+// resource name) does not contain path separators and is not a dot segment,
+// either of which could lead to path traversal.
 func validatePathSegment(kind, value string) error {
 	if strings.Contains(value, "/") || strings.Contains(value, "\\") {
 		return fmt.Errorf("%s %q must not contain path separators", kind, value)
+	}
+	if value == "." || value == ".." {
+		return fmt.Errorf("%s %q is not a valid path segment", kind, value)
 	}
 	return nil
 }
@@ -128,7 +131,7 @@ func (c *KubernetesClient) Get(ctx context.Context, desc ResourceDescriptor, nam
 		return nil, err
 	}
 
-	path := desc.BasePath(namespace) + "/" + name
+	path := desc.BasePath(namespace) + "/" + url.PathEscape(name)
 
 	body, err := c.doRequest(ctx, http.MethodGet, path, nil)
 	if err != nil {
@@ -179,9 +182,30 @@ func (c *KubernetesClient) List(ctx context.Context, desc ResourceDescriptor, na
 	return &list, nil
 }
 
+// WriteOption sets a query parameter on a Create or Update request.
+type WriteOption func(url.Values)
+
+// WithFieldValidation sets the fieldValidation query parameter: "Strict",
+// "Warn" or "Ignore". Grafana's dashboard API treats an unset value as Strict.
+func WithFieldValidation(mode string) WriteOption {
+	return func(v url.Values) { v.Set("fieldValidation", mode) }
+}
+
+// writeQuery encodes opts as a query string, with its leading "?", or "".
+func writeQuery(opts []WriteOption) string {
+	params := url.Values{}
+	for _, opt := range opts {
+		opt(params)
+	}
+	if encoded := params.Encode(); encoded != "" {
+		return "?" + encoded
+	}
+	return ""
+}
+
 // Create creates a new resource (POST to the collection endpoint) and returns
 // the created object.
-func (c *KubernetesClient) Create(ctx context.Context, desc ResourceDescriptor, namespace string, obj map[string]interface{}) (map[string]interface{}, error) {
+func (c *KubernetesClient) Create(ctx context.Context, desc ResourceDescriptor, namespace string, obj map[string]interface{}, opts ...WriteOption) (map[string]interface{}, error) {
 	if err := validatePathSegment("namespace", namespace); err != nil {
 		return nil, err
 	}
@@ -191,7 +215,7 @@ func (c *KubernetesClient) Create(ctx context.Context, desc ResourceDescriptor, 
 		return nil, fmt.Errorf("encode object: %w", err)
 	}
 
-	body, err := c.doRequest(ctx, http.MethodPost, desc.BasePath(namespace), bytes.NewReader(payload))
+	body, err := c.doRequest(ctx, http.MethodPost, desc.BasePath(namespace)+writeQuery(opts), bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
 	}
@@ -206,7 +230,7 @@ func (c *KubernetesClient) Create(ctx context.Context, desc ResourceDescriptor, 
 // Update replaces an existing resource (PUT to the resource endpoint) and
 // returns the updated object. The supplied object must carry the current
 // metadata.resourceVersion (from a prior Get) for optimistic concurrency.
-func (c *KubernetesClient) Update(ctx context.Context, desc ResourceDescriptor, namespace, name string, obj map[string]interface{}) (map[string]interface{}, error) {
+func (c *KubernetesClient) Update(ctx context.Context, desc ResourceDescriptor, namespace, name string, obj map[string]interface{}, opts ...WriteOption) (map[string]interface{}, error) {
 	if err := validatePathSegment("namespace", namespace); err != nil {
 		return nil, err
 	}
@@ -219,7 +243,7 @@ func (c *KubernetesClient) Update(ctx context.Context, desc ResourceDescriptor, 
 		return nil, fmt.Errorf("encode object: %w", err)
 	}
 
-	path := desc.BasePath(namespace) + "/" + name
+	path := desc.BasePath(namespace) + "/" + url.PathEscape(name) + writeQuery(opts)
 	body, err := c.doRequest(ctx, http.MethodPut, path, bytes.NewReader(payload))
 	if err != nil {
 		return nil, err

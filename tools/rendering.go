@@ -37,7 +37,7 @@ func (s *StringOrSlice) UnmarshalJSON(data []byte) error {
 	// Try to unmarshal as an array of strings.
 	var arr []string
 	if err := json.Unmarshal(data, &arr); err != nil {
-		return fmt.Errorf("variables value must be a string or array of strings, got: %s", string(data))
+		return fmt.Errorf("value must be a string or array of strings, got: %s", string(data))
 	}
 	*s = StringOrSlice(arr)
 	return nil
@@ -69,7 +69,7 @@ type GetPanelImageParams struct {
 	Width        *int                     `json:"width,omitempty" jsonschema:"description=Positive viewport width in CSS pixels. See tool description for per-view defaults. Capped so width times scale is at most 3000. The renderer may raise values below its configured minimum (1000 by default)."`
 	Height       *int                     `json:"height,omitempty" jsonschema:"description=Positive viewport height in CSS pixels\\, or -1 for full-page rendering. See tool description for per-view defaults. Positive heights are capped so height times scale is at most 3000. The renderer may raise values below its configured minimum (500 by default)."`
 	TimeRange    *RenderTimeRange         `json:"timeRange,omitempty" jsonschema:"description=Time range for the rendered image"`
-	Variables    map[string]StringOrSlice `json:"variables,omitempty" jsonschema:"description=Dashboard variables to apply. Values can be a single string or an array of strings for multi-value variables (e.g.\\, {\"var-datasource\": \"prometheus\"\\, \"var-instance\": [\"server1\"\\, \"server2\"]})"`
+	Variables    map[string]StringOrSlice `json:"variables,omitempty" jsonschema:"description=Dashboard variables keyed by var-<name>. Values can be a single string or an array of strings for multi-value variables (e.g.\\, {\"var-datasource\": \"prometheus\"\\, \"var-instance\": [\"server1\"\\, \"server2\"]})"`
 	Theme        *string                  `json:"theme,omitempty" jsonschema:"description=Theme for the rendered image: light or dark. Defaults to dark"`
 	Scale        *int                     `json:"scale,omitempty" jsonschema:"description=Image scale factor. See tool description for default and limits. Higher scales reduce the maximum allowed viewport dimensions."`
 	Timeout      *int                     `json:"timeout,omitempty" jsonschema:"description=Rendering timeout in seconds. Defaults to 60\\, capped at 120"`
@@ -111,6 +111,12 @@ func getPanelImage(ctx context.Context, args GetPanelImageParams) (*mcp.CallTool
 
 	if baseURL == "" {
 		return nil, fmt.Errorf("grafana URL not configured. Please set GRAFANA_URL environment variable")
+	}
+
+	for key := range args.Variables {
+		if name, ok := strings.CutPrefix(key, "var-"); !ok || name == "" {
+			return nil, fmt.Errorf("invalid dashboard variable %q: expected var- followed by a name", key)
+		}
 	}
 
 	// The org to render from comes from config.OrgID, which
@@ -175,6 +181,10 @@ func getPanelImage(ctx context.Context, args GetPanelImageParams) (*mcp.CallTool
 			err = fmt.Errorf("%w of %d bytes; try a smaller width, height or scale", errResponseBodyTooLarge, defaultResponseLimitBytes)
 		}
 		return nil, fmt.Errorf("failed to read image data: %w", err)
+	}
+
+	if http.DetectContentType(imageData) != "image/png" {
+		return nil, fmt.Errorf("failed to render image: expected a PNG image")
 	}
 
 	// Rendering succeeded, so always return the image. The deeplink is
@@ -320,9 +330,15 @@ func buildRenderURL(baseURL string, orgID int64, args GetPanelImageParams) (stri
 			params.Set("viewPanel", strconv.Itoa(*args.PanelID))
 		}
 	} else {
-		renderPath = fmt.Sprintf("/render/d/%s", args.DashboardUID)
+		// PathEscape keeps "/", "?" and "#" inside the UID's path segment but
+		// leaves "." and ".." alone, which would address another render route.
+		if args.DashboardUID == "." || args.DashboardUID == ".." {
+			return "", fmt.Errorf("invalid dashboardUid %q", args.DashboardUID)
+		}
+		uid := url.PathEscape(args.DashboardUID)
+		renderPath = fmt.Sprintf("/render/d/%s", uid)
 		if args.PanelID != nil {
-			renderPath = fmt.Sprintf("/render/d-solo/%s", args.DashboardUID)
+			renderPath = fmt.Sprintf("/render/d-solo/%s", uid)
 			params.Set("panelId", strconv.Itoa(*args.PanelID))
 		}
 	}
@@ -506,7 +522,7 @@ func buildDashboardDeeplink(baseURL string, args GetPanelImageParams) (string, e
 
 var GetPanelImage = mcpgrafana.MustTool(
 	"get_panel_image",
-	"Render a Grafana dashboard panel, full dashboard or Explore view as a PNG image. Returns the image as base64 encoded data. Requires the Grafana Image Renderer service to be installed. "+
+	"Export a static PNG of a Grafana dashboard panel, full dashboard or Explore view. Returns the image as base64 encoded data. Requires the Grafana Image Renderer service to be installed. "+
 		"Exactly one of dashboardUid (for stored dashboards), provisioningPreview (for dashboards staged on a provisioning repository branch, e.g. a git-sync PR) or explore (an ad-hoc datasource query rendered in Explore, no saved dashboard needed) must be supplied. "+
 		fmt.Sprintf("Defaults in CSS pixels: panel %dx%d, dashboard %dx%d, Explore %dx%d. Scale defaults to %d for all views and is clamped to %d-%d. Use this for generating visual snapshots of dashboards for reports, alerts, or presentations.",
 			defaultPanelWidth, defaultPanelHeight, defaultDashboardWidth, defaultDashboardHeight, defaultExploreWidth, defaultExploreHeight, defaultRenderScale, defaultRenderScale, maxRenderScale),

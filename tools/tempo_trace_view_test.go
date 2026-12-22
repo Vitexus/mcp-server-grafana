@@ -46,7 +46,7 @@ func TestTraceQueryToolDefinition(t *testing.T) {
 		Required   []string                   `json:"required"`
 	}
 	require.NoError(t, json.Unmarshal(tool.InputSchema.(json.RawMessage), &schema))
-	assert.ElementsMatch(t, []string{"trace_id", "datasourceUid"}, schema.Required)
+	assert.ElementsMatch(t, []string{"trace_id"}, schema.Required)
 	assert.Contains(t, schema.Properties, "focus_span_id")
 }
 
@@ -192,6 +192,7 @@ func TestRenderTraceOmitsLinkWhenPublicURLInvalid(t *testing.T) {
 }
 
 func TestRenderTraceOmitsLinkForDifferentViewerOrg(t *testing.T) {
+	isolateFrontendSettings(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/datasources/uid/tempo-main":

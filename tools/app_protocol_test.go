@@ -7,12 +7,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
 	"github.com/grafana/grafana-plugin-sdk-go/data"
 	mcpgrafana "github.com/grafana/mcp-grafana/v2"
@@ -37,7 +38,8 @@ func clientSession(t *testing.T, ctx context.Context, caps *mcp.ClientCapabiliti
 	t.Cleanup(cancel)
 	s := mcp.NewServer(&mcp.Implementation{Name: "app-test", Version: "1"}, nil)
 	if len(sources) == 0 {
-		sources = []mcpgrafana.Tool{QueryPrometheus, GetTempoTraceTool}
+		QueryPrometheus.Register(s)
+		sources = []mcpgrafana.Tool{GetTempoTraceTool}
 	}
 	for _, source := range sources {
 		source.Register(s)
@@ -76,7 +78,7 @@ func TestAppProtocolDiscovery(t *testing.T) {
 	body, err := json.Marshal(chart.InputSchema)
 	require.NoError(t, err)
 	require.NoError(t, json.Unmarshal(body, &schema))
-	names := []string{"query_prometheus", "get_tempo_trace"}
+	names := []string{"get_tempo_trace"}
 	assert.Equal(t, names, schema.Properties["toolName"].Enum)
 	assert.NotEmpty(t, schema.Properties["toolName"].Description)
 	assert.NotEmpty(t, schema.Properties["arguments"].Description)
@@ -102,7 +104,7 @@ func TestAppProtocolDiscovery(t *testing.T) {
 	assert.Contains(t, resource.Contents[0].Text, "<!doctype html>")
 }
 
-func TestPrometheusQueryAndChartProtocolResults(t *testing.T) {
+func TestPrometheusQueryProtocolResults(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -157,13 +159,10 @@ func TestPrometheusQueryAndChartProtocolResults(t *testing.T) {
 			}
 			query, err := c.CallTool(t.Context(), &mcp.CallToolParams{Name: "query_prometheus", Arguments: args})
 			require.NoError(t, err)
-			chart, err := c.CallTool(t.Context(), &mcp.CallToolParams{Name: "render_grafana_app", Arguments: map[string]any{"toolName": "query_prometheus", "arguments": args}})
-			require.NoError(t, err)
 			assert.Equal(t, tc.wantError, query.IsError)
-			if tc.wantError {
-				assert.Equal(t, query, chart)
-			} else {
-				assertAppDisplayResult(t, "query_prometheus", query, chart)
+			if !tc.wantError {
+				assert.NotEmpty(t, query.Content)
+				assert.NotNil(t, query.StructuredContent)
 			}
 		})
 	}
@@ -246,27 +245,30 @@ func assertAppDisplayResult(t *testing.T, source string, query, view *mcp.CallTo
 	require.False(t, view.IsError)
 	require.NotNil(t, query.StructuredContent)
 	assert.Equal(t, query.StructuredContent, view.StructuredContent)
-	assert.Equal(t, query.Meta, view.Meta)
+	// The view adds only the id of the saved view state, and keeps the _meta of the source as it is.
+	assert.NoError(t, uuid.Validate(fmt.Sprint(view.Meta["viewUUID"])))
+	rest := maps.Clone(view.Meta)
+	delete(rest, "viewUUID")
+	assert.True(t, maps.EqualFunc(rest, query.Meta, assert.ObjectsAreEqual), "source _meta %v, view _meta %v", query.Meta, rest)
 	require.Len(t, query.Content, 1)
 	assert.True(t, json.Valid([]byte(query.Content[0].(*mcp.TextContent).Text)))
 	require.Len(t, view.Content, 1)
 	text, ok := view.Content[0].(*mcp.TextContent)
 	require.True(t, ok)
-	assert.Equal(t, fmt.Sprintf("Displayed %s result in the Grafana App.", source), text.Text)
+	assert.Equal(t, fmt.Sprintf("Sent the %s result to the Grafana App. The view draws after this result.", source), text.Text)
 }
 
 func TestAppRejectsUnavailableSourcesAndInvalidArguments(t *testing.T) {
-	c := appSession(t, t.Context(), QueryPrometheus)
+	c := appSession(t, t.Context(), GetTempoTraceTool)
 	for _, tc := range []struct {
 		name   string
 		source string
 		args   map[string]any
 	}{
-		{name: "disabled source", source: "get_tempo_trace", args: map[string]any{"trace_id": testTraceID, "datasourceUid": "tempo-main"}},
 		{name: "arbitrary tool", source: "delete_dashboard", args: map[string]any{"uid": "prod"}},
 		{name: "recursive call", source: "render_grafana_app", args: map[string]any{}},
-		{name: "unknown input", source: "query_prometheus", args: map[string]any{"unexpected": true}},
-		{name: "nested organization", source: "query_prometheus", args: map[string]any{"orgId": 42}},
+		{name: "unknown input", source: "get_tempo_trace", args: map[string]any{"unexpected": true}},
+		{name: "nested organization", source: "get_tempo_trace", args: map[string]any{"orgId": 42}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			result, err := c.CallTool(t.Context(), &mcp.CallToolParams{Name: "render_grafana_app", Arguments: map[string]any{
@@ -278,30 +280,25 @@ func TestAppRejectsUnavailableSourcesAndInvalidArguments(t *testing.T) {
 	}
 }
 
-// The App reads the viz Renderer resource only to draw query_datasource results (#1589), so a server without that
-// source does not list it.
-func TestVizRendererResourceOnlyWithQueryDatasource(t *testing.T) {
-	listsRenderer := func(t *testing.T, register func(*mcp.Server)) bool {
-		t.Helper()
-		s := mcp.NewServer(&mcp.Implementation{Name: "app-test", Version: "1"}, nil)
-		register(s)
-		serverTransport, clientTransport := mcp.NewInMemoryTransports()
-		go func() { _ = s.Run(t.Context(), serverTransport) }()
-		c, err := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1"}, nil).Connect(t.Context(), clientTransport, nil)
+func TestAddAppToolRejectsRetiredPrometheusSource(t *testing.T) {
+	s := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+	require.PanicsWithValue(t, "query_prometheus is no longer a Grafana App source; use QueryDatasource for charts", func() {
+		AddAppTool(s, QueryPrometheus)
+	})
+}
+
+// AddAppTool adds the tool that declares the viz Renderer only with the source that the Renderer draws (#1654).
+func TestAddAppToolDeclaresVizRenderer(t *testing.T) {
+	listed := func(sources ...mcpgrafana.Tool) bool {
+		result, err := appSession(t, t.Context(), sources...).ListTools(t.Context(), nil)
 		require.NoError(t, err)
-		t.Cleanup(func() { _ = c.Close() })
-		resources, err := c.ListResources(t.Context(), nil)
-		require.NoError(t, err)
-		for _, resource := range resources.Resources {
-			if strings.HasPrefix(resource.URI, "ui://grafana/viz-renderer-") {
+		for _, tool := range result.Tools {
+			if tool.Name == "grafana_app_viz_renderer" {
 				return true
 			}
 		}
 		return false
 	}
-
-	assert.False(t, listsRenderer(t, func(s *mcp.Server) { AddAppTool(s, QueryPrometheus, GetTempoTraceTool) }))
-	assert.True(t, listsRenderer(t, func(s *mcp.Server) { AddAppTool(s, QueryPrometheus, QueryDatasource) }))
-	assert.False(t, listsRenderer(t, Resolve(Policy{Categories: []string{"rendering", "prometheus", "tempo"}}).Register))
-	assert.True(t, listsRenderer(t, Resolve(Policy{Categories: []string{"rendering", "prometheus", "dsquery"}}).Register))
+	require.True(t, listed(GetTempoTraceTool, QueryDatasource), "query_datasource is a source")
+	require.False(t, listed(GetTempoTraceTool), "no source draws with the Renderer")
 }

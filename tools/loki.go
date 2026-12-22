@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/grafana/grafana-openapi-client-go/models"
 	mcpgrafana "github.com/grafana/mcp-grafana/v2"
@@ -23,6 +26,12 @@ const (
 
 	// MaxLokiLogLimit is the maximum number of log lines that can be requested
 	MaxLokiLogLimit = 100
+
+	// MaxLokiResponseBytes is the default byte budget for the log entries of one query_loki_logs result.
+	MaxLokiResponseBytes = 16 << 10
+
+	// maxLokiLineBytes is the longest log line kept before it is clipped.
+	maxLokiLineBytes = 2 << 10
 )
 
 type Client struct {
@@ -223,7 +232,7 @@ func (c *Client) fetchData(ctx context.Context, urlPath, matcher, startRFC3339, 
 
 // ListLokiLabelNamesParams defines the parameters for listing Loki label names
 type ListLokiLabelNamesParams struct {
-	DatasourceUID string `json:"datasourceUid" jsonschema:"required,description=The UID of the datasource to query"`
+	DatasourceUID string `json:"datasourceUid,omitempty" jsonschema:"description=The UID of the datasource to query. Omit to use the only or default Loki datasource"`
 	Matcher       string `json:"matcher,omitempty" jsonschema:"description=Optionally\\, a stream selector to narrow the search to matching streams (Loki: LogQL\\, e.g. '{namespace=\"prod\"}'; VictoriaLogs: LogsQL). Defaults to searching across all streams."`
 	StartRFC3339  string `json:"startRfc3339,omitempty" jsonschema:"description=Optionally\\, the start time of the query in RFC3339 format or relative time (e.g. 'now-1h') (defaults to 1 hour ago)"`
 	EndRFC3339    string `json:"endRfc3339,omitempty" jsonschema:"description=Optionally\\, the end time of the query in RFC3339 format or relative time (e.g. 'now') (defaults to now)"`
@@ -262,7 +271,7 @@ func listLokiLabelNames(ctx context.Context, args ListLokiLabelNamesParams) ([]s
 var ListLokiLabelNames = mcpgrafana.MustTool(
 	"list_loki_label_names",
 	"Lists all available label/field names (keys) found in logs within a specified Loki or VictoriaLogs datasource and time range. Returns a list of unique label strings (e.g., `[\"app\", \"env\", \"pod\"]`). If the time range is not provided, it defaults to the last hour. Optionally narrow the search to a subset of streams with `matcher` (e.g. `{namespace=\"prod\"}`).",
-	listLokiLabelNames,
+	withDefaultWindowNote(listLokiLabelNames, "startRfc3339", func(a ListLokiLabelNamesParams) bool { return a.StartRFC3339 == "" }),
 	mcpgrafana.WithTitleAnnotation("List Loki label names"),
 	mcpgrafana.WithIdempotentHintAnnotation(true),
 	mcpgrafana.WithReadOnlyHintAnnotation(true),
@@ -273,7 +282,7 @@ var ListLokiLabelNames = mcpgrafana.MustTool(
 
 // ListLokiLabelValuesParams defines the parameters for listing Loki label values
 type ListLokiLabelValuesParams struct {
-	DatasourceUID string `json:"datasourceUid" jsonschema:"required,description=The UID of the datasource to query"`
+	DatasourceUID string `json:"datasourceUid,omitempty" jsonschema:"description=The UID of the datasource to query. Omit to use the only or default Loki datasource"`
 	LabelName     string `json:"labelName" jsonschema:"required,description=The name of the label to retrieve values for (e.g. 'app'\\, 'env'\\, 'pod')"`
 	Matcher       string `json:"matcher,omitempty" jsonschema:"description=Optionally\\, a stream selector to narrow the search to matching streams (Loki: LogQL\\, e.g. '{namespace=\"prod\"}'; VictoriaLogs: LogsQL). Defaults to searching across all streams."`
 	StartRFC3339  string `json:"startRfc3339,omitempty" jsonschema:"description=Optionally\\, the start time of the query in RFC3339 format or relative time (e.g. 'now-1h') (defaults to 1 hour ago)"`
@@ -314,7 +323,7 @@ func listLokiLabelValues(ctx context.Context, args ListLokiLabelValuesParams) ([
 var ListLokiLabelValues = mcpgrafana.MustTool(
 	"list_loki_label_values",
 	"Retrieves all unique values associated with a specific `labelName` within a Loki or VictoriaLogs datasource and time range. Returns a list of string values (e.g., for `labelName=\"env\"`, might return `[\"prod\", \"staging\", \"dev\"]`). Useful for discovering filter options. Defaults to the last hour if the time range is omitted. Optionally narrow the search to a subset of streams with `matcher` (e.g. `{namespace=\"prod\"}`) — for example, to list `service` values seen only within a specific namespace.",
-	listLokiLabelValues,
+	withDefaultWindowNote(listLokiLabelValues, "startRfc3339", func(a ListLokiLabelValuesParams) bool { return a.StartRFC3339 == "" }),
 	mcpgrafana.WithTitleAnnotation("List Loki label values"),
 	mcpgrafana.WithIdempotentHintAnnotation(true),
 	mcpgrafana.WithReadOnlyHintAnnotation(true),
@@ -374,18 +383,20 @@ func getDefaultTimeRange(startRFC3339, endRFC3339 string) (string, string) {
 
 // QueryLokiLogsParams defines the parameters for querying Loki logs
 type QueryLokiLogsParams struct {
-	DatasourceUID string `json:"datasourceUid" jsonschema:"required,description=The UID of the datasource to query"`
+	DatasourceUID string `json:"datasourceUid,omitempty" jsonschema:"description=The UID of the datasource to query. Omit to use the only or default Loki datasource"`
 	LogQL         string `json:"logql" jsonschema:"required,description=The LogQL query to execute against Loki. This can be a simple label matcher or a complex query with filters\\, parsers\\, and expressions. Supports full LogQL syntax including label matchers\\, filter operators\\, pattern expressions\\, and pipeline operations."`
 	StartRFC3339  string `json:"startRfc3339,omitempty" jsonschema:"description=Optionally\\, the start time of the query in RFC3339 format or relative time (e.g. 'now-1h')"`
 	EndRFC3339    string `json:"endRfc3339,omitempty" jsonschema:"description=Optionally\\, the end time of the query in RFC3339 format or relative time (e.g. 'now')"`
 	Limit         int    `json:"limit,omitempty" jsonschema:"default=10,description=Optionally\\, the maximum number of log lines to return (default max: 100\\, configurable by MCP server)."`
 	Direction     string `json:"direction,omitempty" jsonschema:"description=Optionally\\, the direction of the query: 'forward' (oldest first) or 'backward' (newest first\\, default)"`
-	QueryType     string `json:"queryType,omitempty" jsonschema:"description=Query type: 'range' (default) or 'instant'. Instant queries return a single value at one point in time. Range queries return values over a time window. Use 'instant' for metric queries when you want the current value. On VictoriaLogs\\, 'instant' returns the newest log lines from the hour before endRfc3339 (default now)."`
+	QueryType     string `json:"queryType,omitempty" jsonschema:"enum=range,enum=instant,description=Query type: 'range' (default) or 'instant'. Instant queries return a single value at one point in time. Range queries return values over a time window. Use 'instant' for metric queries when you want the current value. On VictoriaLogs\\, 'instant' returns the newest log lines from the hour before endRfc3339 (default now)."`
 	StepSeconds   int    `json:"stepSeconds,omitempty" jsonschema:"description=Resolution step in seconds for range metric queries. When running metric queries with queryType='range'\\, this controls the time resolution of the returned data points."`
-	Format        string `json:"format,omitempty" jsonschema:"enum=full,enum=compact,description=Output format for log (streams) queries: 'full' (default) returns every entry with its own label metadata; 'compact' groups lines by stream so each label set is emitted only once\\, substantially reducing response size for broad queries. Structured metadata keys that are constant within a stream appear once on the stream header; keys that vary across lines appear per-line. Ignored for metric queries."`
+	Format        string `json:"format,omitempty" jsonschema:"enum=full,enum=compact,enum=loki,description=Output format for log (streams) queries: 'full' (default) returns every entry with its own label metadata; 'compact' groups lines by stream so each label set is emitted only once\\, substantially reducing response size for broad queries. Structured metadata keys that are constant within a stream appear once on the stream header; keys that vary across lines appear per-line. Ignored for metric queries. 'loki' returns Loki's query_range JSON\\, also for metric queries."`
 
 	// step overrides StepSeconds for run_panel_query, whose $__auto can be sub-second.
 	step time.Duration
+	// byteBudget caps the size of the returned log entries; 0 means no cap.
+	byteBudget int
 }
 
 // QueryMetadata provides context about the query results for AI agents
@@ -393,6 +404,7 @@ type QueryMetadata struct {
 	LinesReturned     int    `json:"linesReturned"`
 	MaxLinesAllowed   int    `json:"maxLinesAllowed"`
 	ResultsTruncated  bool   `json:"resultsTruncated"`
+	LinesClipped      int    `json:"linesClipped,omitempty"`
 	TotalLinesScanned *int   `json:"totalLinesScanned"` // nil if stats unavailable, 0 if actually zero lines scanned
 	StartTime         string `json:"startTime,omitempty"`
 	EndTime           string `json:"endTime,omitempty"`
@@ -404,6 +416,32 @@ type QueryLokiLogsResult struct {
 	Streams  []CompactStream   `json:"streams,omitempty"` // Populated instead of per-entry labels when format=compact
 	Hints    *EmptyResultHints `json:"hints,omitempty"`
 	Metadata *QueryMetadata    `json:"metadata,omitempty"`
+
+	loki *lokiFormatResult // set when format=loki, returned instead of the fields above
+}
+
+// lokiFormatResult is Loki's /loki/api/v1/query_range body (without stats), plus hints and metadata.
+type lokiFormatResult struct {
+	Status   string            `json:"status"`
+	Data     lokiNativeData    `json:"data"`
+	Hints    *EmptyResultHints `json:"hints,omitempty"`
+	Metadata *QueryMetadata    `json:"metadata,omitempty"`
+}
+
+type lokiNativeData struct {
+	ResultType string `json:"resultType"`
+	Result     []any  `json:"result"`
+}
+
+type lokiNativeStream struct {
+	Stream map[string]string `json:"stream"`
+	Values [][2]string       `json:"values"`
+}
+
+type lokiNativeSeries struct {
+	Metric map[string]string `json:"metric"`
+	Values [][2]any          `json:"values,omitempty"` // matrix
+	Value  []any             `json:"value,omitempty"`  // vector
 }
 
 // CompactStream groups log lines that share the same label set. The compact
@@ -462,6 +500,97 @@ func enforceLogLimit(ctx context.Context, requestedLimit int) int {
 		return maxLimit
 	}
 	return requestedLimit
+}
+
+// lokiResponseBudget returns the configured byte budget for query_loki_logs results.
+func lokiResponseBudget(ctx context.Context) int {
+	if n := mcpgrafana.GrafanaConfigFromContext(ctx).MaxLokiResponseBytes; n > 0 {
+		return n
+	}
+	return MaxLokiResponseBytes
+}
+
+// clipLogLine shortens line to at most maxBytes plus a marker, without splitting a rune.
+func clipLogLine(line string, maxBytes int) (string, bool) {
+	if len(line) <= maxBytes {
+		return line, false
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(line[cut]) {
+		cut--
+	}
+	return fmt.Sprintf("%s...[clipped %d bytes]", line[:cut], len(line)-cut), true
+}
+
+// applyLogByteBudget clips long lines and keeps the longest run of entries whose output in
+// format fits budget. The first entry is always kept. It returns the kept entries, the
+// clipped line count and whether entries were dropped.
+func applyLogByteBudget(entries []LogEntry, budget int, format string) ([]LogEntry, int, bool) {
+	cut := make([]bool, len(entries))
+	for i := range entries {
+		entries[i].Line, cut[i] = clipLogLine(entries[i].Line, maxLokiLineBytes)
+	}
+	// Output only grows as entries are added, so binary search the prefix length:
+	// O(n log n) instead of rendering every prefix.
+	kept := sort.Search(len(entries), func(i int) bool {
+		return logOutputSize(entries[:i+1], format) > budget
+	})
+	kept = max(kept, min(len(entries), 1))
+	clipped := 0
+	for _, c := range cut[:kept] {
+		if c {
+			clipped++
+		}
+	}
+	return entries[:kept], clipped, kept < len(entries)
+}
+
+// logOutputSize is the JSON size of entries as format writes them.
+func logOutputSize(entries []LogEntry, format string) int {
+	var out any = entries
+	switch format {
+	case "compact":
+		out = compactLogEntries(entries)
+	case "loki":
+		native, err := newLokiNativeData("streams", entries)
+		if err != nil {
+			return 0
+		}
+		out = native
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return 0
+	}
+	return len(b)
+}
+
+// lokiBudgetHints explains a clipped or budget-cut query_loki_logs result and how to narrow it,
+// in the syntax of the backend that ran the query.
+func lokiBudgetHints(budget, kept, clipped int, overBudget, victoria bool) *EmptyResultHints {
+	h := &EmptyResultHints{
+		Summary:        fmt.Sprintf("%d log lines longer than %d bytes were clipped.", clipped, maxLokiLineBytes),
+		PossibleCauses: []string{fmt.Sprintf("Some log lines are longer than %d bytes.", maxLokiLineBytes)},
+	}
+	if overBudget {
+		h.Summary = fmt.Sprintf("The result was cut to fit the %d-byte response budget: %d lines returned, %d long lines clipped.",
+			budget, kept, clipped)
+		h.PossibleCauses = []string{"The query matched more log text than fits in one response."}
+	}
+	h.SuggestedActions = []string{"Narrow the time range with startRfc3339 and endRfc3339."}
+	if victoria {
+		h.SuggestedActions = append(h.SuggestedActions,
+			"Use a more selective stream filter or add word or field filters to the LogsQL query.",
+			"Return only the fields you need (e.g. | fields _time, _msg).")
+	} else {
+		h.SuggestedActions = append(h.SuggestedActions,
+			"Use a more selective stream selector or add line filters (|= \"...\").",
+			"Return only the fields you need with a parser and line_format (e.g. | json | line_format \"{{.msg}}\").")
+	}
+	if overBudget {
+		h.SuggestedActions = append(h.SuggestedActions, "Lower limit to return fewer lines.")
+	}
+	return h
 }
 
 // queryLokiLogs queries logs from a Loki-compatible datasource. The actual
@@ -597,6 +726,80 @@ func varyingOnly(entry, constant map[string]string) map[string]string {
 	return out
 }
 
+// newLokiNativeData rebuilds the data field of Loki's query_range response from entries.
+// Streams use the uncategorized form: stream labels, structured metadata and parsed labels in one set.
+func newLokiNativeData(resultType string, entries []LogEntry) (lokiNativeData, error) {
+	result := []any{}
+	streams := map[string]*lokiNativeStream{}
+	for _, e := range entries {
+		metric := e.Labels
+		if metric == nil {
+			metric = map[string]string{} // Loki emits {} for a series without labels
+		}
+		switch resultType {
+		case "streams":
+			labels := maps.Clone(metric)
+			maps.Copy(labels, e.StructuredMetadata)
+			maps.Copy(labels, e.Parsed)
+			key := labelsKey(labels)
+			s, ok := streams[key]
+			if !ok {
+				s = &lokiNativeStream{Stream: labels}
+				streams[key] = s
+				result = append(result, s)
+			}
+			s.Values = append(s.Values, [2]string{e.Timestamp, e.Line})
+		case "vector":
+			if e.Value == nil {
+				continue
+			}
+			ts, err := lokiNativeTime(e.Timestamp)
+			if err != nil {
+				return lokiNativeData{}, err
+			}
+			value := []any{ts, strconv.FormatFloat(*e.Value, 'f', -1, 64)}
+			result = append(result, &lokiNativeSeries{Metric: metric, Value: value})
+		default:
+			series := &lokiNativeSeries{Metric: metric}
+			for _, v := range e.Values {
+				ts, err := lokiNativeTime(v.Timestamp)
+				if err != nil {
+					return lokiNativeData{}, err
+				}
+				series.Values = append(series.Values, [2]any{ts, strconv.FormatFloat(v.Value, 'f', -1, 64)})
+			}
+			result = append(result, series)
+		}
+	}
+	return lokiNativeData{ResultType: resultType, Result: result}, nil
+}
+
+// isLogQLLogQuery reports whether logql is a log query. In LogQL grammar only a
+// log query starts with a stream selector, after comments and parentheses.
+func isLogQLLogQuery(logql string) bool {
+	s := logql
+	for {
+		s = strings.TrimLeft(s, " \t\r\n(")
+		switch {
+		case strings.HasPrefix(s, "#"), strings.HasPrefix(s, "//"):
+			_, s, _ = strings.Cut(s, "\n")
+		case strings.HasPrefix(s, "/*"):
+			_, s, _ = strings.Cut(s[2:], "*/")
+		default:
+			return strings.HasPrefix(s, "{")
+		}
+	}
+}
+
+// lokiNativeTime turns a "seconds.millis" sample timestamp into the JSON number Loki emits.
+func lokiNativeTime(ts string) (json.Number, error) {
+	f, err := strconv.ParseFloat(ts, 64)
+	if err != nil {
+		return "", fmt.Errorf("invalid Loki sample timestamp %q: %w", ts, err)
+	}
+	return json.Number(strconv.FormatFloat(f, 'f', -1, 64)), nil
+}
+
 func queryLokiLogs(ctx context.Context, args QueryLokiLogsParams) (*QueryLokiLogsResult, error) {
 	if strings.TrimSpace(args.LogQL) == "" {
 		return nil, fmt.Errorf("logql is required")
@@ -604,9 +807,15 @@ func queryLokiLogs(ctx context.Context, args QueryLokiLogsParams) (*QueryLokiLog
 
 	format := strings.ToLower(strings.TrimSpace(args.Format))
 	switch format {
-	case "", "full", "compact":
+	case "", "full", "compact", "loki":
 	default:
-		return nil, fmt.Errorf("invalid format %q: must be 'full' or 'compact'", args.Format)
+		return nil, fmt.Errorf("invalid format %q: must be 'full', 'compact' or 'loki'", args.Format)
+	}
+
+	switch args.QueryType {
+	case "", "range", "instant":
+	default:
+		return nil, fmt.Errorf("invalid queryType %q: must be 'range' or 'instant'", args.QueryType)
 	}
 
 	backend, err := lokiBackendForDatasource(ctx, args.DatasourceUID)
@@ -678,11 +887,15 @@ func queryLokiLogs(ctx context.Context, args QueryLokiLogsParams) (*QueryLokiLog
 	// Truncation only applies to log (streams) queries — metric responses
 	// don't carry a row limit on Loki and VictoriaLogs returns metric
 	// shapes only for stats queries we don't route here.
-	truncated := false
+	truncated, clipped, overBudget := false, 0, false
 	if result.ResultType == "streams" {
 		truncated = len(entries) > limit
 		if truncated {
 			entries = entries[:limit]
+		}
+		if args.byteBudget > 0 {
+			entries, clipped, overBudget = applyLogByteBudget(entries, args.byteBudget, format)
+			truncated = truncated || overBudget
 		}
 	}
 
@@ -692,6 +905,7 @@ func queryLokiLogs(ctx context.Context, args QueryLokiLogsParams) (*QueryLokiLog
 			LinesReturned:     len(entries),
 			MaxLinesAllowed:   limit,
 			ResultsTruncated:  truncated,
+			LinesClipped:      clipped,
 			TotalLinesScanned: result.TotalLinesScanned,
 			StartTime:         startTimeStr,
 			EndTime:           endTimeStr,
@@ -704,7 +918,13 @@ func queryLokiLogs(ctx context.Context, args QueryLokiLogsParams) (*QueryLokiLog
 			Query:          args.LogQL,
 			StartTime:      startTime,
 			EndTime:        endTime,
+			Cause:          lokiEmptyCause(ctx, backend, args.LogQL, startTime, endTime, time.Now(), result.TotalLinesScanned),
 		})
+	}
+
+	if overBudget || clipped > 0 {
+		_, victoria := backend.(*victoriaLogsBackend)
+		out.Hints = lokiBudgetHints(args.byteBudget, len(entries), clipped, overBudget, victoria)
 	}
 
 	if usedDefaultTimeRange && out.Hints == nil {
@@ -713,6 +933,23 @@ func queryLokiLogs(ctx context.Context, args QueryLokiLogsParams) (*QueryLokiLog
 			PossibleCauses:   []string{},
 			SuggestedActions: []string{"If results seem incomplete or you need data from a wider time range, provide explicit startRfc3339 and endRfc3339 parameters."},
 		}
+	} else if usedDefaultTimeRange && (overBudget || clipped > 0) {
+		out.Hints.SuggestedActions = append(out.Hints.SuggestedActions,
+			"This query used the default 1-hour lookback window; a shorter explicit window returns less.")
+	}
+
+	if format == "loki" {
+		resultType := result.ResultType
+		if len(entries) == 0 && isLogQLLogQuery(args.LogQL) {
+			// No log frame came back, so the frames path guessed matrix or vector.
+			resultType = "streams"
+		}
+		data, err := newLokiNativeData(resultType, entries)
+		if err != nil {
+			return nil, err
+		}
+		out.loki = &lokiFormatResult{Status: "success", Data: data, Hints: out.Hints, Metadata: out.Metadata}
+		return out, nil
 	}
 
 	// Compact format only applies to log (streams) responses; metric results
@@ -726,11 +963,24 @@ func queryLokiLogs(ctx context.Context, args QueryLokiLogsParams) (*QueryLokiLog
 	return out, nil
 }
 
+// queryLokiLogsTool returns Loki's native shape when format=loki, else the usual result.
+func queryLokiLogsTool(ctx context.Context, args QueryLokiLogsParams) (any, error) {
+	args.byteBudget = lokiResponseBudget(ctx)
+	out, err := queryLokiLogs(ctx, args)
+	if err != nil {
+		return nil, err
+	}
+	if out.loki != nil {
+		return out.loki, nil
+	}
+	return out, nil
+}
+
 // QueryLokiLogs is a tool for querying logs from Loki
 var QueryLokiLogs = mcpgrafana.MustTool(
 	"query_loki_logs",
 	"Executes a log query against a Loki or VictoriaLogs datasource and returns matching log entries (or metric samples on Loki). Defaults to the last hour, a limit of 10 entries, and 'backward' direction (newest first). The `logql` parameter takes LogQL on Loki and LogsQL on VictoriaLogs (e.g., Loki: `{app=\"foo\"} |= \"error\"`; VictoriaLogs: `{app=\"foo\"} \"error\"`). To count matching log lines precisely, use a `count_over_time()` metric query with queryType='instant'. For broad queries that match many lines, set `format` to 'compact' to group results by stream and avoid repeating label metadata on every line. Query cost is the bytes scanned, which the index statistics for the stream selector over the same time range estimate before a broad selector or long time range is run. If this server enables the Loki cost guardrail, expensive queries are rejected before execution: query cost is bytes SCANNED, determined only by the stream selector and time range — line filters (|=) and parsers (| json) reduce what is returned, not what is scanned. Use a stream selector with at least one selective positive label matcher (never `{}`, `=~\".*\"`/`=~\".+\"`, or negative-only matchers), keep time ranges narrow; rejected queries return rewrite guidance.",
-	queryLokiLogs,
+	queryLokiLogsTool,
 	mcpgrafana.WithTitleAnnotation("Query Loki logs"),
 	mcpgrafana.WithIdempotentHintAnnotation(true),
 	mcpgrafana.WithReadOnlyHintAnnotation(true),
@@ -815,7 +1065,7 @@ func (c *Client) fetchPatterns(ctx context.Context, query, startRFC3339, endRFC3
 
 // QueryLokiStatsParams defines the parameters for querying Loki stats
 type QueryLokiStatsParams struct {
-	DatasourceUID string `json:"datasourceUid" jsonschema:"required,description=The UID of the datasource to query"`
+	DatasourceUID string `json:"datasourceUid,omitempty" jsonschema:"description=The UID of the datasource to query. Omit to use the only or default Loki datasource"`
 	LogQL         string `json:"logql" jsonschema:"required,description=The LogQL matcher expression to execute. This parameter only accepts label matcher expressions and does not support full LogQL queries. Line filters\\, pattern operations\\, and metric aggregations are not supported by the stats API endpoint. Only simple label selectors can be used here."`
 	StartRFC3339  string `json:"startRfc3339,omitempty" jsonschema:"description=Optionally\\, the start time of the query in RFC3339 format or relative time (e.g. 'now-1h')"`
 	EndRFC3339    string `json:"endRfc3339,omitempty" jsonschema:"description=Optionally\\, the end time of the query in RFC3339 format or relative time (e.g. 'now')"`
@@ -861,7 +1111,7 @@ var QueryLokiStats = mcpgrafana.MustTool(
 
 // QueryLokiPatternsParams defines the parameters for querying Loki patterns
 type QueryLokiPatternsParams struct {
-	DatasourceUID string `json:"datasourceUid" jsonschema:"required,description=The UID of the datasource to query"`
+	DatasourceUID string `json:"datasourceUid,omitempty" jsonschema:"description=The UID of the datasource to query. Omit to use the only or default Loki datasource"`
 	LogQL         string `json:"logql" jsonschema:"required,description=A LogQL stream selector to identify the logs to analyze for patterns (e.g. {job=\"foo\"\\, namespace=\"bar\"})"`
 	StartRFC3339  string `json:"startRfc3339,omitempty" jsonschema:"description=Optionally\\, the start time of the query in RFC3339 format or relative time (e.g. 'now-1h') (defaults to 1 hour ago)"`
 	EndRFC3339    string `json:"endRfc3339,omitempty" jsonschema:"description=Optionally\\, the end time of the query in RFC3339 format or relative time (e.g. 'now') (defaults to now)"`

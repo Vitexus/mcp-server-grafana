@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"text/scanner"
 
 	"github.com/PaesslerAG/gval"
 	"github.com/PaesslerAG/jsonpath"
@@ -412,10 +413,11 @@ type UpdateDashboardParams struct {
 	Operations []PatchOperation `json:"operations,omitempty" jsonschema:"description=Array of patch operations for targeted updates. More efficient than full dashboard JSON for small changes. Common paths: '$.templating.list/-' to add a variable\\, '$.annotations.list/-' to add a saved dashboard annotation query/definition\\, '$.panels[0].targets[0].expr' to replace a panel query. v2 paths: '$.elements.<name>.spec.title'\\, '$.variables/-'\\, '$.layout.spec.items/-'."`
 
 	// Common parameters
-	FolderUID string `json:"folderUid,omitempty" jsonschema:"description=The UID of the dashboard's folder"`
+	FolderUID string `json:"folderUid,omitempty" jsonschema:"description=The UID of the dashboard's folder. Omit to keep an existing dashboard in its folder"`
 	Message   string `json:"message,omitempty" jsonschema:"description=Set a commit message for the version history"`
 	Overwrite bool   `json:"overwrite,omitempty" jsonschema:"description=Overwrite the dashboard if it exists. Otherwise create one"`
 	UserID    int64  `json:"userId,omitempty" jsonschema:"description=ID of the user making the change"`
+	Ref       string `json:"ref,omitempty" jsonschema:"description=Git Sync only: branch to commit a repository-managed dashboard to. Omit to commit to the repository's configured branch\\, which Grafana applies at once. A new branch name opens a branch to review and merge."`
 }
 
 // updateDashboard intelligently handles dashboard updates using either full JSON or patch operations.
@@ -425,7 +427,10 @@ func updateDashboard(ctx context.Context, args UpdateDashboardParams) (*models.P
 	if err != nil {
 		return nil, err
 	}
-	if dashboard != nil && dashboard.UID != nil && *dashboard.UID != "" {
+	// A commit to a review branch is not live until merged, so a link would 404.
+	// Such a save reports its branch instead of success.
+	live := args.Ref == "" || (dashboard != nil && dashboard.Status != nil && *dashboard.Status == statusSuccess)
+	if dashboard != nil && dashboard.UID != nil && *dashboard.UID != "" && live {
 		// Return a user-facing link, including when Grafana is accessed internally.
 		// Keep the API's URL if no instance URL is available: the save succeeded.
 		if deeplink, err := generateDeeplink(ctx, GenerateDeeplinkParams{
@@ -451,11 +456,22 @@ func updateDashboardContent(ctx context.Context, args UpdateDashboardParams) (*m
 		return updateDashboardWithPatches(ctx, args)
 	} else if args.Dashboard != nil {
 		// Full dashboard update: use the provided JSON
-		if err := rejectV1BodyOverV2Stored(ctx, args.Dashboard); err != nil {
+		if res, handled, err := saveFullJSONToRepoIfManaged(ctx, args); handled || err != nil {
+			return res, err
+		}
+		if args.Ref != "" {
+			uid, _ := args.Dashboard["uid"].(string)
+			return nil, errRefOutsideRepo(uid)
+		}
+		stored, err := rejectV1BodyOverV2Stored(ctx, args.Dashboard)
+		if err != nil {
 			return nil, err
 		}
 		if err := rejectNewV1Dashboard(ctx, args.Dashboard); err != nil {
 			return nil, err
+		}
+		if !isV2DashboardJSON(args.Dashboard) {
+			return saveV1FullJSON(ctx, args, stored)
 		}
 		return updateDashboardWithFullJSON(ctx, args)
 	} else if args.UID != "" && len(args.Operations) == 0 {
@@ -491,28 +507,40 @@ func updateDashboardWithPatches(ctx context.Context, args UpdateDashboardParams)
 	// accidental mutation by patch operations (classic v1 dashboards only).
 	origID := dashboardMap["id"]
 
-	// Apply each patch operation. The JSONPath engine is schema-agnostic, so
-	// the same code patches both classic v1 bodies and v2 specs; only the paths
-	// differ (e.g. $.panels[0].title vs $.elements.<name>.spec.title).
-	for i, op := range args.Operations {
-		switch op.Op {
-		case "replace", "add":
-			if err := applyJSONPath(dashboardMap, op.Path, op.Value, false); err != nil {
-				return nil, fmt.Errorf("operation %d (%s at %s): %w", i, op.Op, op.Path, err)
-			}
-		case "remove":
-			if err := applyJSONPath(dashboardMap, op.Path, nil, true); err != nil {
-				return nil, fmt.Errorf("operation %d (%s at %s): %w", i, op.Op, op.Path, err)
-			}
-		default:
-			return nil, fmt.Errorf("operation %d: unsupported operation '%s'", i, op.Op)
+	// The JSONPath engine is schema-agnostic, so the same code patches both
+	// classic v1 bodies and v2 specs; only the paths differ (e.g.
+	// $.panels[0].title vs $.elements.<name>.spec.title).
+	if err := applyPatchOperations(dashboardMap, args.Operations); err != nil {
+		return nil, err
+	}
+
+	// Grafana rejects direct writes to Git Sync managed dashboards; commit the
+	// change to the repository file instead.
+	if src := repoSourceOf(res.Object); src != nil {
+		if args.FolderUID != "" && res.Meta != nil && args.FolderUID != res.Meta.FolderUID {
+			return nil, fmt.Errorf("dashboard %q is managed by repository %q; moving it to another folder means moving its file, which update_dashboard does not do", args.UID, src.Repo)
 		}
+		return saveDashboardToRepo(ctx, http.MethodPut, *src, res.APIVersion, args.UID, dashboardMap, args)
+	}
+	if args.Ref != "" {
+		return nil, errRefOutsideRepo(args.UID)
 	}
 
 	// v2 dashboards are written back through the Kubernetes API to preserve the
 	// native schema (the legacy save endpoint would down-convert to v1).
 	if res.IsV2 {
 		return updateDashboardV2(ctx, args.UID, res, args)
+	}
+
+	// The legacy save drops labels, so it would publish a draft. Save a draft
+	// through the Kubernetes API, starting from its stored object.
+	if res.Object != nil && isDraft(res.Object) {
+		dashboardMap["uid"] = args.UID
+		return updateV1ViaK8s(ctx, args.UID, res.Object, UpdateDashboardParams{
+			Dashboard: dashboardMap,
+			FolderUID: args.FolderUID,
+			Message:   args.Message,
+		})
 	}
 
 	// Restore identity fields so the Grafana API updates the existing
@@ -648,6 +676,10 @@ func isK8sNotFound(err error) bool {
 	return errors.As(err, &apiErr) && apiErr.StatusCode == 404
 }
 
+// errMsgVersionConflict explains a save without overwrite of a dashboard whose
+// stored version differs from the body's.
+const errMsgVersionConflict = "unable to save dashboard: it already exists and the body's version is missing or not the current one, so it may have changed since it was read. Fetch it again with get_dashboard_by_uid and reapply the change to that copy. overwrite=true would discard whatever changed in between"
+
 // updateDashboardWithFullJSON performs a traditional full dashboard update
 func updateDashboardWithFullJSON(ctx context.Context, args UpdateDashboardParams) (*models.PostDashboardOKBody, error) {
 	// A full dashboard JSON in the v2 schema (elements/layout) must be written
@@ -673,7 +705,7 @@ func updateDashboardWithFullJSON(ctx context.Context, args UpdateDashboardParams
 		// one sent, usually because the dashboard changed since it was read.
 		var apiErr *runtime.APIError
 		if errors.As(err, &apiErr) && apiErr.IsCode(http.StatusConflict) {
-			return nil, fmt.Errorf("unable to save dashboard: it already exists and the body's version is missing or not the current one, so it may have changed since it was read. Fetch it again with get_dashboard_by_uid and reapply the change to that copy. overwrite=true would discard whatever changed in between: %w", err)
+			return nil, fmt.Errorf("%s: %w", errMsgVersionConflict, err)
 		}
 		return nil, fmt.Errorf("unable to save dashboard: %w", err)
 	}
@@ -688,35 +720,39 @@ func updateDashboardWithFullJSON(ctx context.Context, args UpdateDashboardParams
 // dashboard stored as v2. The legacy save endpoint would down-convert it to v1,
 // silently dropping v2-only structure such as tabs. It is the mirror of the
 // v2-over-v1 check in createOrUpdateDashboardV2.
-func rejectV1BodyOverV2Stored(ctx context.Context, dashboard map[string]interface{}) error {
+//
+// It returns the stored dashboard, read through the Kubernetes API, so the save
+// can see its labels. That is nil when the uid is new, and when there was
+// nothing to check: no uid, a v2 body, or a Grafana without the v1beta1 API.
+func rejectV1BodyOverV2Stored(ctx context.Context, dashboard map[string]interface{}) (*dashboardResult, error) {
 	uid, _ := dashboard["uid"].(string)
 	if uid == "" || isV2DashboardJSON(dashboard) {
-		return nil
+		return nil, nil
 	}
 	k8s := mcpgrafana.KubernetesClientFromContext(ctx)
 	if k8s == nil {
-		return nil
+		return nil, nil
 	}
 	versions, err := k8s.GroupVersions(ctx, dashboardAPIGroup)
 	if err != nil {
 		// Fail closed, like fetchDashboard: an inconclusive check must not let a
 		// possibly lossy write through.
-		return fmt.Errorf("determine %s capability: %w", dashboardAPIGroup, err)
+		return nil, fmt.Errorf("determine %s capability: %w", dashboardAPIGroup, err)
 	}
 	if !slices.Contains(versions, dashboardReadVersion) {
-		return nil // pre-v2 Grafana: no v2 dashboards can exist
+		return nil, nil // pre-v2 Grafana: no v2 dashboards can exist
 	}
 	existing, err := fetchDashboardViaK8s(ctx, k8s, uid, true)
 	if isK8sNotFound(err) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return fmt.Errorf("check existing dashboard %s: %w", uid, err)
+		return nil, fmt.Errorf("check existing dashboard %s: %w", uid, err)
 	}
 	if existing.IsV2 {
-		return fmt.Errorf("dashboard %q is stored as %s and cannot be replaced with a classic v1 (panels[]) body: Grafana would down-convert it, dropping v2-only content such as tabs. Use patch operations (uid + operations) against the v2 spec, or send a full v2 body (elements/layout); fetch it with get_dashboard_by_uid to see its current v2 structure", uid, existing.APIVersion)
+		return nil, fmt.Errorf("dashboard %q is stored as %s and cannot be replaced with a classic v1 (panels[]) body: Grafana would down-convert it, dropping v2-only content such as tabs. Use patch operations (uid + operations) against the v2 spec, or send a full v2 body (elements/layout); fetch it with get_dashboard_by_uid to see its current v2 structure", uid, existing.APIVersion)
 	}
-	return nil
+	return existing, nil
 }
 
 // preferredV2Version picks the most stable, newest v2 version the dashboard API
@@ -898,17 +934,17 @@ func createOrUpdateDashboardV2(ctx context.Context, args UpdateDashboardParams) 
 	if version == "" {
 		return nil, fmt.Errorf("this Grafana does not serve a v2 version of %s (served: %v), so a v2 (elements/layout) dashboard cannot be created; send a classic v1 (panels[]) body instead", dashboardAPIGroup, versions)
 	}
-	metadata := map[string]interface{}{"namespace": ns}
-	if uid != "" {
-		metadata["name"] = uid
-	}
 	obj := map[string]interface{}{
 		"apiVersion": dashboardAPIGroup + "/" + version,
 		"kind":       "Dashboard",
-		"metadata":   metadata,
+		"metadata":   newDashboardMetadata(ns, uid),
 		"spec":       spec,
 	}
 	applyV2WriteMetadata(obj, args)
+	grantDefaultPermissions(obj, args.FolderUID)
+	if draftModeEnabled(ctx) {
+		setDraftLabel(obj)
+	}
 	created, err := k8s.Create(ctx, dashboardDescriptor(version), ns, obj)
 	if err != nil {
 		return nil, fmt.Errorf("create dashboard %q via k8s api: %w", uid, err)
@@ -918,6 +954,26 @@ func createOrUpdateDashboardV2(ctx context.Context, args UpdateDashboardParams) 
 		createdUID = k8sNestedString(created, "metadata", "name")
 	}
 	return postDashboardOKBodyFromK8s(created, createdUID), nil
+}
+
+// applyPatchOperations applies replace, add and remove operations to obj in
+// order. Callers sort the operations with sortArrayRemovesDescending first.
+func applyPatchOperations(obj map[string]interface{}, operations []PatchOperation) error {
+	for i, op := range operations {
+		switch op.Op {
+		case "replace", "add":
+			if err := applyJSONPath(obj, op.Path, op.Value, false); err != nil {
+				return fmt.Errorf("operation %d (%s at %s): %w", i, op.Op, op.Path, err)
+			}
+		case "remove":
+			if err := applyJSONPath(obj, op.Path, nil, true); err != nil {
+				return fmt.Errorf("operation %d (%s at %s): %w", i, op.Op, op.Path, err)
+			}
+		default:
+			return fmt.Errorf("operation %d: unsupported operation '%s'", i, op.Op)
+		}
+	}
+	return nil
 }
 
 // sortArrayRemovesDescending reorders remove operations on the same array
@@ -1034,7 +1090,7 @@ var GetDashboardByUID = mcpgrafana.MustTool(
 
 var UpdateDashboard = mcpgrafana.MustTool(
 	"update_dashboard",
-	"Create or update a dashboard. Returns the saved dashboard UID and dashboard link in the 'url' field, using the instance public URL when available. Two modes: (1) Full JSON — provide 'dashboard' for new dashboards or complete replacements. (2) Patch — provide 'uid' + 'operations' to make targeted changes to an existing dashboard. One of these two modes is required; 'folderUid', 'message', and 'overwrite' are supplementary and do nothing on their own. Dashboard authoring guidance: if a saved query must support one, many, or All values from a multi-select variable inside a regex expression or matcher, save '${var:regex}' rather than plain '$var'. Saved dashboard annotation queries/definitions live in dashboard JSON under 'annotations.list'; annotation events are stored separately and are not part of the dashboard JSON. For stat panels over the current dashboard range, make the query return the range-level result the stat should display; panel-side reduction only reduces returned series and does not compute peak-over-range or ratio-of-peaks semantics for you. Patch operations support JSONPaths like '$.panels[0].targets[0].expr', '$.panels[1].title', '$.panels[2].targets[0].datasource', '$.templating.list/-', and '$.annotations.list/-'. Append to arrays with '/- ' syntax: '$.panels/- '. Remove by index: {\"op\": \"remove\", \"path\": \"$.panels[2]\"}. Multiple removes on the same array are automatically reordered to avoid index-shifting issues. Note: only numeric array indices are supported in patch paths; filter expressions like [?(@.id==2)] and wildcards like [*] are not supported. Schema: prefer v2 for new dashboards; if this Grafana lacks v2 the save fails saying so, then send v1. Keep an existing dashboard in its stored schema (indicated by 'isV2'/'apiVersion' on the fetched dashboard). A body with top-level 'elements'/'layout' is saved as v2. Send list fields as [] when empty; the server fills links, tags, variables and each panel's links and transformations if omitted. Minimal v2 body: "+dashboardV2Skeleton+". For tabs, layout is {\"kind\":\"TabsLayout\",\"spec\":{\"tabs\":[{\"kind\":\"TabsLayoutTab\",\"spec\":{\"title\":\"A\",\"layout\":<GridLayout>}}]}}.",
+	"Create or update a dashboard. Returns the saved dashboard UID and dashboard link in the 'url' field, using the instance public URL when available. Two modes: (1) Full JSON — provide 'dashboard' for new dashboards or complete replacements. (2) Patch — provide 'uid' + 'operations' to make targeted changes to an existing dashboard. One of these two modes is required; 'folderUid', 'message', and 'overwrite' are supplementary and do nothing on their own. Dashboard authoring guidance: if a saved query must support one, many, or All values from a multi-select variable inside a regex expression or matcher, save '${var:regex}' rather than plain '$var'. Saved dashboard annotation queries/definitions live in dashboard JSON under 'annotations.list'; annotation events are stored separately and are not part of the dashboard JSON. For stat panels over the current dashboard range, make the query return the range-level result the stat should display; panel-side reduction only reduces returned series and does not compute peak-over-range or ratio-of-peaks semantics for you. Patch operations support JSONPaths like '$.panels[0].targets[0].expr', '$.panels[1].title', '$.panels[2].targets[0].datasource', '$.templating.list/-', and '$.annotations.list/-'. Append to arrays with '/- ' syntax: '$.panels/- '. Remove by index: {\"op\": \"remove\", \"path\": \"$.panels[2]\"}. Multiple removes on the same array are automatically reordered to avoid index-shifting issues. Git Sync: a dashboard in a repository-managed folder is saved by committing its file to the repository (pass 'ref' to commit to a review branch instead of the configured branch). A dashboard that already exists outside the repository cannot be saved into such a folder until it is deleted. Note: only numeric array indices are supported in patch paths; filter expressions like [?(@.id==2)] and wildcards like [*] are not supported. Schema: prefer v2 for new dashboards; if this Grafana lacks v2 the save fails saying so, then send v1. Keep an existing dashboard in its stored schema (indicated by 'isV2'/'apiVersion' on the fetched dashboard). A body with top-level 'elements'/'layout' is saved as v2. Send list fields as [] when empty; the server fills links, tags, variables and each panel's links and transformations if omitted. Minimal v2 body: "+dashboardV2Skeleton+". For tabs, layout is {\"kind\":\"TabsLayout\",\"spec\":{\"tabs\":[{\"kind\":\"TabsLayoutTab\",\"spec\":{\"title\":\"A\",\"layout\":<GridLayout>}}]}}.",
 	updateDashboard,
 	mcpgrafana.WithTitleAnnotation("Create or update dashboard"),
 	mcpgrafana.WithReadOnlyHintAnnotation(false),
@@ -1063,6 +1119,8 @@ type datasourceInfo struct {
 type panelQuery struct {
 	Title string `json:"title"`
 	Query string `json:"query"`
+	// LegendFormat names the series as the panel does. It is set with Query, since a Target already holds it.
+	LegendFormat string `json:"legendFormat,omitempty"`
 	// Target holds the panel's raw query target, minus the datasource and refId
 	// returned separately. It is set for a target built in a datasource's visual
 	// editor (CloudWatch metric search, InfluxDB's query builder), which has no
@@ -1126,7 +1184,7 @@ func GetDashboardPanelQueriesTool(ctx context.Context, args DashboardPanelQuerie
 
 var GetDashboardPanelQueries = mcpgrafana.MustTool(
 	"get_dashboard_panel_queries",
-	"Retrieve panel queries from a Grafana dashboard. Supports all datasource types (Prometheus, Loki, CloudWatch, SQL, etc.), row-nested panels and library panels (resolved from their library element). A library panel that cannot be resolved returns an entry with a warning naming its uid. Optionally filter to a specific panel by ID with `panelId`. Provide `variables` (an empty object uses saved selections) or `start`/`end` to populate `processedQuery` and `requiredVariables`. Referenced All selections, and variables saved without a value, return `warnings` requesting explicit values. Returns an array of objects with fields: title, query (raw expression), datasource (object with uid and type), and optionally processedQuery, refId, requiredVariables, and target. Targets built in a visual editor (CloudWatch metric search, InfluxDB query builder) have no string expression: those return an empty query plus `target`, the panel's raw query JSON. They can be executed as panel queries but not as standalone expressions.",
+	"Retrieve panel queries from a Grafana dashboard. Supports all datasource types (Prometheus, Loki, CloudWatch, SQL, etc.), row-nested panels and library panels (resolved from their library element). A library panel that cannot be resolved returns an entry with a warning naming its uid. Optionally filter to a specific panel by ID with `panelId`. Provide `variables` (an empty object uses saved selections) or `start`/`end` to populate `processedQuery` and `requiredVariables`. Referenced All selections, and variables saved without a value, return `warnings` requesting explicit values. Returns an array of objects with fields: title, query (raw expression), datasource (object with uid and type), and optionally legendFormat, processedQuery, refId, requiredVariables, and target. Pass legendFormat with the query to name the series as the panel does. Targets built in a visual editor (CloudWatch metric search, InfluxDB query builder) have no string expression: those return an empty query plus `target`, the panel's raw query JSON. They can be executed as panel queries but not as standalone expressions.",
 	GetDashboardPanelQueriesTool,
 	mcpgrafana.WithTitleAnnotation("Get dashboard panel queries"),
 	mcpgrafana.WithIdempotentHintAnnotation(true),
@@ -1163,16 +1221,62 @@ func getDashboardProperty(ctx context.Context, args GetDashboardPropertyParams) 
 		return nil, fmt.Errorf("unmarshal dashboard JSON: %w", err)
 	}
 
-	// Apply JSONPath expression
-	builder := gval.Full(jsonpath.Language())
-	path, err := builder.NewEvaluable(args.JSONPath)
+	return evalDashboardProperty(ctx, dashboardData, args.JSONPath, res.IsV2)
+}
+
+// dashboardPropertyLanguage is JSONPath plus single-quoted string literals
+// ('id', @.type=='row'), which gval otherwise rejects as invalid Go char
+// literals.
+var dashboardPropertyLanguage = gval.Full(jsonpath.Language(), gval.PrefixExtension(scanner.Char, parseSingleQuoted))
+
+func parseSingleQuoted(_ context.Context, p *gval.Parser) (gval.Evaluable, error) {
+	text := p.TokenText()
+	var b strings.Builder
+	b.WriteByte('"')
+	for i := 1; i < len(text)-1; i++ {
+		switch c := text[i]; {
+		case c == '\\' && i+1 < len(text)-1 && text[i+1] == '\'':
+			b.WriteByte('\'')
+			i++
+		case c == '\\' && i+1 < len(text)-1:
+			b.WriteByte(c)
+			b.WriteByte(text[i+1])
+			i++
+		case c == '"':
+			b.WriteString(`\"`)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	b.WriteByte('"')
+	s, err := strconv.Unquote(b.String())
 	if err != nil {
-		return nil, fmt.Errorf("create JSONPath evaluable '%s': %w", args.JSONPath, err)
+		return nil, fmt.Errorf("could not parse string %s: %w", text, err)
+	}
+	return p.Const(s), nil
+}
+
+// evalDashboardProperty applies a JSONPath expression to a dashboard spec. A
+// path that does not match names the dashboard's schema and top-level keys,
+// since callers often use v1 paths on v2 dashboards and vice versa.
+func evalDashboardProperty(ctx context.Context, dashboardData interface{}, jsonPath string, isV2 bool) (interface{}, error) {
+	path, err := dashboardPropertyLanguage.NewEvaluable(jsonPath)
+	if err != nil {
+		return nil, fmt.Errorf("create JSONPath evaluable '%s': %w", jsonPath, err)
 	}
 
 	result, err := path(ctx, dashboardData)
 	if err != nil {
-		return nil, fmt.Errorf("apply JSONPath '%s': %w", args.JSONPath, err)
+		schema := "classic v1"
+		if isV2 {
+			schema = "v2"
+		}
+		var keys []string
+		if m, ok := dashboardData.(map[string]interface{}); ok {
+			keys = slices.Sorted(maps.Keys(m))
+		}
+		return nil, fmt.Errorf("apply JSONPath '%s': %w (this dashboard uses the %s schema; its top-level keys are: %s)",
+			jsonPath, err, schema, strings.Join(keys, ", "))
 	}
 
 	return result, nil
@@ -1215,6 +1319,10 @@ type PanelSummary struct {
 	Type        string `json:"type"`
 	Description string `json:"description,omitempty"`
 	QueryCount  int    `json:"queryCount"`
+	// Path is the JSON path of the panel in the dashboard (e.g.
+	// "$.panels[3].panels[1]" for a panel nested in a row), usable with
+	// update_dashboard patches.
+	Path string `json:"path,omitempty"`
 }
 
 type VariableSummary struct {
@@ -1255,30 +1363,14 @@ func getDashboardSummary(ctx context.Context, args GetDashboardSummaryParams) (*
 	// Extract time range
 	summary.TimeRange = extractTimeRange(db)
 
-	// Extract panel summaries. Modern dashboards put panels at the top
-	// level; legacy schemaVersion <= 14 dashboards put them under
-	// "rows":[{panels:[...]}] with no top-level "panels".
-	if panels := safeArray(db, "panels"); panels != nil {
-		summary.PanelCount = len(panels)
-		for _, p := range panels {
-			if panelObj, ok := p.(map[string]interface{}); ok {
-				summary.Panels = append(summary.Panels, extractPanelSummary(panelObj))
-			}
-		}
-	} else if rows := safeArray(db, "rows"); rows != nil {
-		for _, r := range rows {
-			row, ok := r.(map[string]interface{})
-			if !ok {
-				continue
-			}
-			for _, p := range safeArray(row, "panels") {
-				if panelObj, ok := p.(map[string]interface{}); ok {
-					summary.Panels = append(summary.Panels, extractPanelSummary(panelObj))
-				}
-			}
-		}
-		summary.PanelCount = len(summary.Panels)
+	// Extract panel summaries, including panels collapsed into a row and
+	// legacy schemaVersion <= 14 "rows":[{panels:[...]}] dashboards.
+	for _, lp := range collectAllPanelsWithPaths(db) {
+		ps := extractPanelSummary(lp.panel)
+		ps.Path = lp.path
+		summary.Panels = append(summary.Panels, ps)
 	}
+	summary.PanelCount = len(summary.Panels)
 
 	// Extract variable summaries
 	if templating := safeObject(db, "templating"); templating != nil {

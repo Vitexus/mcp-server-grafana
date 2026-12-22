@@ -2,11 +2,11 @@ import { cx } from '@emotion/css';
 import { Button } from './design';
 import { LoadingIndicator } from './design';
 import { GlobalCSSVariables } from './design';
-import { CircleAlert, CircleCheck, ExternalLink, Info } from 'lucide-react';
+import { Check, ExternalLink, Info, TriangleAlert, X } from 'lucide-react';
 import { type MouseEventHandler, type ReactNode, useId } from 'react';
 
 import grafanaLogo from './grafana.svg';
-import { getMcpAppShellStyles, mcpAppShellCSSVariables } from './McpAppShell.styles';
+import { FEEDBACK_TONES, getMcpAppShellStyles, mcpAppShellCSSVariables } from './McpAppShell.styles';
 
 export type McpAppColorMode = 'light' | 'dark';
 
@@ -30,9 +30,12 @@ export interface McpAppOpenInGrafana {
 }
 
 export interface McpAppFeedback {
-  tone: 'success' | 'error' | 'info';
+  tone: (typeof FEEDBACK_TONES)[number];
   message: ReactNode;
+  /** One action for the message, as Retry or View, before Close. */
   action?: McpAppAction;
+  /** Shows Close, an icon button at the end. */
+  onDismiss?: { onClick: () => void; disabled?: boolean };
 }
 
 export interface McpAppTip {
@@ -51,7 +54,8 @@ export interface McpAppShellProps {
    */
   colorMode: McpAppColorMode;
   children?: ReactNode;
-  summary: McpAppSummary;
+  /** The summary card. With none, the shell is named by `product`, and the content comes first. */
+  summary?: McpAppSummary;
   primaryAction?: McpAppAction;
   secondaryAction?: McpAppAction;
   openInGrafana?: McpAppOpenInGrafana;
@@ -65,15 +69,17 @@ type ActionButtonProps = {
   action: McpAppAction;
   variant: 'default' | 'secondary' | 'ghost';
   size?: 'xs' | 'sm' | 'default';
+  className?: string;
 };
 
-function ActionButton({ action, variant, size = 'sm' }: ActionButtonProps) {
+function ActionButton({ action, variant, size = 'sm', className }: ActionButtonProps) {
   const styles = getMcpAppShellStyles();
   return (
     <Button
       type="button"
       variant={variant}
       size={size}
+      className={className}
       onClick={action.pending ? undefined : action.onClick}
       disabled={action.disabled}
       aria-disabled={action.pending || undefined}
@@ -90,8 +96,9 @@ function ActionButton({ action, variant, size = 'sm' }: ActionButtonProps) {
 }
 
 const feedbackIcon = {
-  success: CircleCheck,
-  error: CircleAlert,
+  success: Check,
+  warning: TriangleAlert,
+  error: TriangleAlert,
   info: Info,
 } as const;
 
@@ -122,7 +129,8 @@ export function McpAppShell({
         <article
           className={cx(styles.shell, layout === 'wide' && styles.wide, density === 'compact' && styles.compact)}
           data-color-mode={colorMode}
-          aria-labelledby={titleId}
+          aria-labelledby={summary ? titleId : undefined}
+          aria-label={summary ? undefined : product}
         >
           <header className={styles.header}>
             <div className={styles.identity}>
@@ -159,18 +167,20 @@ export function McpAppShell({
             )}
           </header>
 
-          <div className={cx(styles.summary, density === 'compact' && styles.compactSummary)}>
-            <div className={styles.summaryHeader}>
-              <span className={styles.summaryLabel}>{summary.label}</span>
-              {summary.status}
+          {summary && (
+            <div className={cx(styles.summary, density === 'compact' && styles.compactSummary)}>
+              <div className={styles.summaryHeader}>
+                <span className={styles.summaryLabel}>{summary.label}</span>
+                {summary.status}
+              </div>
+              <h1 id={titleId} className={styles.summaryTitle}>
+                {summary.title}
+              </h1>
+              {summary.description !== undefined && summary.description !== null && (
+                <div className={styles.summaryDescription}>{summary.description}</div>
+              )}
             </div>
-            <h1 id={titleId} className={styles.summaryTitle}>
-              {summary.title}
-            </h1>
-            {summary.description !== undefined && summary.description !== null && (
-              <div className={styles.summaryDescription}>{summary.description}</div>
-            )}
-          </div>
+          )}
 
           {children !== undefined && children !== null && <div className={styles.content}>{children}</div>}
 
@@ -187,10 +197,8 @@ export function McpAppShell({
                 <div
                   className={cx(
                     styles.feedback,
-                    styles.narrowFeedback,
-                    feedback.tone === 'success' && styles.feedbackSuccess,
-                    feedback.tone === 'error' && styles.feedbackError,
-                    feedback.tone === 'info' && styles.feedbackInfo
+                    styles.feedbackTone[feedback.tone],
+                    !feedback.action && styles.feedbackNoAction,
                   )}
                 >
                   <span className={styles.feedbackIcon} aria-hidden="true">
@@ -204,21 +212,39 @@ export function McpAppShell({
                     {feedback.message}
                   </div>
                   {feedback.action && (
-                    <div className={cx(styles.feedbackAction, styles.narrowFeedbackAction)}>
-                      <ActionButton action={feedback.action} variant="ghost" size="xs" />
+                    <div className={styles.feedbackAction}>
+                      <ActionButton
+                        action={feedback.action}
+                        variant="default"
+                        size="xs"
+                        className={styles.feedbackPrimary}
+                      />
                     </div>
+                  )}
+                  {feedback.onDismiss && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      className={styles.feedbackClose}
+                      aria-label="Close"
+                      onClick={feedback.onDismiss.onClick}
+                      disabled={feedback.onDismiss.disabled}
+                    >
+                      <X size={16} aria-hidden="true" />
+                    </Button>
                   )}
                 </div>
               )}
 
               {tip && (
                 <aside className={cx(styles.tip, styles.narrowFeedback)}>
-                  <span className={styles.feedbackIcon} aria-hidden="true">
+                  <span className={styles.tipIcon} aria-hidden="true">
                     <Info size={16} aria-hidden="true" />
                   </span>
-                  <div className={styles.feedbackMessage}>{tip.message}</div>
+                  <div className={styles.tipMessage}>{tip.message}</div>
                   {tip.action && (
-                    <div className={cx(styles.feedbackAction, styles.narrowFeedbackAction)}>
+                    <div className={cx(styles.tipAction, styles.narrowFeedbackAction)}>
                       <ActionButton action={tip.action} variant="ghost" size="xs" />
                     </div>
                   )}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -78,10 +79,11 @@ type lokiQueryResult struct {
 // they don't have to re-fetch it (mirroring backendForDatasource in
 // prom_backend.go).
 func lokiBackendForDatasource(ctx context.Context, uid string) (lokiBackend, error) {
-	ds, err := datasource.ByUID(ctx, uid)
+	ds, err := datasource.Resolve(ctx, uid, "Loki", func(t string) bool { return t == "loki" || t == victoriaLogsDatasourceType })
 	if err != nil {
 		return nil, err
 	}
+	uid = ds.UID
 
 	switch ds.Type {
 	case victoriaLogsDatasourceType:
@@ -149,7 +151,12 @@ func (b *lokiNativeBackend) ListLabelNames(ctx context.Context, matcher string, 
 }
 
 func (b *lokiNativeBackend) ListLabelValues(ctx context.Context, labelName, matcher string, start, end time.Time) ([]string, error) {
-	urlPath := fmt.Sprintf("/loki/api/v1/label/%s/values", labelName)
+	// PathEscape keeps "/", "?" and "#" inside the label's path segment but
+	// leaves "." and ".." alone, which would address another route.
+	if labelName == "." || labelName == ".." {
+		return nil, fmt.Errorf("invalid label name %q", labelName)
+	}
+	urlPath := fmt.Sprintf("/loki/api/v1/label/%s/values", url.PathEscape(labelName))
 	query, err := labelEnumerationQuery(ctx, matcher)
 	if err != nil {
 		return nil, err

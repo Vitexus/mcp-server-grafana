@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -26,19 +27,61 @@ const dsQueryResponse = `{"results":{
 // runQueryDatasource calls the source as render_grafana_app does, against a fake /api/ds/query.
 func runQueryDatasource(t *testing.T, arguments, response string) (*mcp.CallToolResult, map[string]any, error) {
 	t.Helper()
+	return runDatasourceTool(t, newQueryDatasource(saveListing{metricNames: true, labelValues: true}), arguments, response)
+}
+
+func runDatasourceTool(t *testing.T, tool mcpgrafana.Tool, arguments, response string, configs ...mcpgrafana.GrafanaConfig) (*mcp.CallToolResult, map[string]any, error) {
+	t.Helper()
 	var posted map[string]any
 	grafana := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// The handler runs outside the test goroutine, so it must not use require.
-		assert.Equal(t, "/api/ds/query", r.URL.Path)
+		// Only data source prom has a name; other lookups, and the frontend settings, are not found.
+		switch r.URL.Path {
+		case "/api/ds/query":
+		case "/api/datasources/uid/sql", "/api/datasources/uid/custom", "/api/datasources/uid/amazon", "/api/datasources/uid/vm":
+			uid := strings.TrimPrefix(r.URL.Path, "/api/datasources/uid/")
+			kind := map[string]string{
+				"sql": "postgres", "custom": "custom-plugin",
+				"amazon": "grafana-amazonprometheus-datasource", "vm": victoriaMetricsDatasourceType,
+			}[uid]
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"uid":%q,"type":%q}`, uid, kind)
+			return
+		case "/api/datasources/uid/cloud":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"uid":"cloud","type":"stackdriver","jsonData":{"defaultProject":"configured"}}`))
+			return
+		case "/api/datasources/uid/prom":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"uid":"prom","name":"Prometheus","type":"prometheus"}`))
+			return
+		case "/api/datasources/uid/lookalike":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"uid":"lookalike","type":"grafana-foo-bar-prometheus-datasource"}`))
+			return
+		case "/api/datasources/uid/amp":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"uid":"amp","name":"Amazon Managed Prometheus","type":"grafana-amazonprometheus-datasource"}`))
+			return
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		assert.NoError(t, json.Unmarshal(body, &posted))
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(response))
 	}))
 	t.Cleanup(grafana.Close)
-	ctx := mcpgrafana.WithGrafanaConfig(context.Background(), mcpgrafana.GrafanaConfig{URL: grafana.URL})
-	result, err := QueryDatasource.Handler(ctx, &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{
-		Name: "query_datasource", Arguments: json.RawMessage(arguments),
+	config := mcpgrafana.GrafanaConfig{}
+	if len(configs) > 0 {
+		config = configs[0]
+	}
+	config.URL = grafana.URL
+	ctx := mcpgrafana.WithGrafanaConfig(context.Background(), config)
+	ctx = mcpgrafana.WithGrafanaClient(ctx, mcpgrafana.NewGrafanaClient(ctx, grafana.URL, "", nil))
+	result, err := tool.Handler(ctx, &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{
+		Name: tool.Tool.Name, Arguments: json.RawMessage(arguments),
 	}})
 	return result, posted, err
 }
@@ -73,8 +116,39 @@ func TestQueryDatasourceResult(t *testing.T) {
 	assert.Equal(t, map[string]any{"uid": "prom"}, first["datasource"])
 	assert.Equal(t, float64(defaultDSMaxDataPoints), first["maxDataPoints"])
 	assert.Equal(t, "{{job}}", first["legendFormat"])
-	rangeMs := content.Data.Range.To - content.Data.Range.From
-	assert.Equal(t, float64(rangeMs/defaultDSMaxDataPoints), first["intervalMs"])
+	// 6h over 1000 points is 21.6s, which Grafana rounds to 20s.
+	assert.Equal(t, float64(20000), first["intervalMs"])
+}
+
+func TestQueryDatasourceName(t *testing.T) {
+	result, _, err := runQueryDatasource(t, `{"datasourceUid":"prom","queries":[{"refId":"A","expr":"up"}]}`, dsQueryResponse)
+	require.NoError(t, err)
+	assert.Equal(t, "Prometheus", result.StructuredContent.(*QueryDatasourceResult).DatasourceName)
+}
+
+func TestQueryDatasourceNameMissing(t *testing.T) {
+	// A data source the lookup cannot find still charts, without a name.
+	result, _, err := runQueryDatasource(t, `{"datasourceUid":"other","queries":[{"refId":"A","expr":"up"}]}`, dsQueryResponse)
+	require.NoError(t, err)
+	require.False(t, result.IsError)
+	assert.Empty(t, result.StructuredContent.(*QueryDatasourceResult).DatasourceName)
+}
+
+func TestDSIntervalMsRoundsAsGrafana(t *testing.T) {
+	// The range over 1000 points, rounded as rangeutil.roundInterval of Grafana. An unrounded 7d interval (604.8s) makes
+	// the Prometheus data source expand $__rate_interval to 10m19.8s, which PromQL rejects.
+	for _, tc := range []struct {
+		span time.Duration
+		want int64
+	}{
+		{15 * time.Minute, 1000},
+		{time.Hour, 5000},
+		{6 * time.Hour, 20000},
+		{24 * time.Hour, 60000},
+		{7 * 24 * time.Hour, 600000},
+	} {
+		assert.Equal(t, tc.want, dsIntervalMs(tc.span.Milliseconds(), defaultDSMaxDataPoints), tc.span.String())
+	}
 }
 
 func TestQueryDatasourceGrafanaURL(t *testing.T) {
@@ -161,10 +235,10 @@ func TestQueryDatasourceNullDatasourceGetsTheDefault(t *testing.T) {
 	assert.Equal(t, map[string]any{"uid": "prom"}, query["datasource"])
 }
 
-// dsStringBody is a response whose size is n bytes: one frame with one string.
+// dsStringBody is a response whose size is n bytes: one frame with a string and a number, so a chart fits.
 func dsStringBody(n int) string {
-	head := `{"results":{"A":{"status":200,"frames":[{"schema":{"fields":[{"name":"v","type":"string"}]},"data":{"values":[["`
-	tail := `"]]}}]}}}`
+	head := `{"results":{"A":{"status":200,"frames":[{"schema":{"fields":[{"name":"v","type":"string"},{"name":"n","type":"number"}]},"data":{"values":[["`
+	tail := `"],[1]]}}]}}}`
 	return head + strings.Repeat("x", n-len(head)-len(tail)) + tail
 }
 
@@ -257,13 +331,12 @@ func TestQueryDatasourceTypeAndUnit(t *testing.T) {
 	assert.Equal(t, "streamgraph", content.Chart)
 	assert.Equal(t, "grafana-echartsstream-panel", content.Panel.Type)
 	assert.Equal(t, map[string]any{"streamChartType": "river"}, content.Panel.Options)
-	require.NotNil(t, content.Panel.FieldConfig)
-	assert.Equal(t, "reqps", content.Panel.FieldConfig.Defaults.Unit)
+	unit := map[string]any{"defaults": map[string]any{"unit": "reqps"}}
+	assert.Equal(t, unit, content.Panel.FieldConfig)
 	require.NotEmpty(t, content.Alternatives)
 	for _, alternative := range content.Alternatives {
 		assert.NotEqual(t, "streamgraph", alternative.Chart)
-		require.NotNil(t, alternative.Panel.FieldConfig)
-		assert.Equal(t, "reqps", alternative.Panel.FieldConfig.Defaults.Unit)
+		assert.Equal(t, unit, alternative.Panel.FieldConfig)
 	}
 	body, err := json.Marshal(content)
 	require.NoError(t, err)
@@ -278,6 +351,12 @@ func TestQueryDatasourceNoUnitHasNoFieldConfig(t *testing.T) {
 	assert.NotContains(t, string(body), "fieldConfig")
 }
 
+func TestQueryDatasourceOffsetGuidanceWithoutPrometheusTools(t *testing.T) {
+	result, _, err := runQueryDatasource(t, `{"datasourceUid":"prom","queries":[{"refId":"A","expr":"up offset 1h"}]}`, `{"results":{"A":{"frames":[]}}}`)
+	require.NoError(t, err)
+	require.Contains(t, appText("query_datasource", result.StructuredContent, nil), "Query A: The query uses an offset or @ modifier")
+}
+
 func TestQueryDatasourceNoRowsDoesNotCheckType(t *testing.T) {
 	// tool.19: with no rows the type is not checked, and the chart is the chart of the type.
 	result, _, err := runQueryDatasource(t,
@@ -290,7 +369,7 @@ func TestQueryDatasourceNoRowsDoesNotCheckType(t *testing.T) {
 
 func TestQueryDatasourceRejectsUnknownType(t *testing.T) {
 	result, posted, err := runQueryDatasource(t,
-		`{"datasourceUid":"prom","type":"gauge","queries":[{"refId":"A"}]}`, dsQueryResponse)
+		`{"datasourceUid":"prom","type":"pie","queries":[{"refId":"A"}]}`, dsQueryResponse)
 	if err == nil {
 		require.True(t, result.IsError)
 	}
@@ -298,18 +377,20 @@ func TestQueryDatasourceRejectsUnknownType(t *testing.T) {
 	body, err := json.Marshal(QueryDatasource.Tool.InputSchema)
 	require.NoError(t, err)
 	assert.Contains(t, string(body), `"sankey"`)
-	assert.Contains(t, string(body), `Each chart needs: timeseries (a time field and number fields)`)
+	// tool.50: the description of type does not list the data that each chart needs.
+	assert.Contains(t, string(body), `"description":"Optional chart to draw. With no type, the chart comes from the data. get_chart_options gives the data that a chart needs."`)
+	assert.NotContains(t, string(body), "a time field and number fields")
 }
 
 func TestQueryDatasourceTypeMismatchWhenNoChartFits(t *testing.T) {
-	// tool.20: if no chart fits, <charts> is the chart of the pick.
+	// tool.20: if no chart fits, <charts> is none.
 	result, _, err := runQueryDatasource(t,
 		`{"datasourceUid":"prom","type":"sankey","queries":[{"refId":"A"}]}`,
 		`{"results":{"A":{"status":200,"frames":[{"schema":{"fields":[{"name":"ok","type":"boolean"}]},"data":{"values":[[true,false]]}}]}}}`)
 	require.NoError(t, err)
 	require.True(t, result.IsError)
 	assert.Equal(t,
-		"type-mismatch: sankey needs source, target and value fields. Charts that fit: barchart.",
+		"type-mismatch: sankey needs source, target and value fields, or number fields with source and target labels. Charts that fit: none.",
 		result.Content[0].(*mcp.TextContent).Text)
 }
 
@@ -361,6 +442,279 @@ func TestQueryDatasourceStatusWithoutResults(t *testing.T) {
 			} else {
 				assert.Contains(t, message, "returned no results")
 			}
+		})
+	}
+}
+
+func TestQueryDatasourcePicksStatForOneRow(t *testing.T) {
+	// One row matches the single-value rule of pick.json, which picks stat.
+	response := `{"results":{"A":{"status":200,"frames":[{"schema":{"refId":"A","fields":[{"name":"time","type":"time"},{"name":"value","type":"number"}]},"data":{"values":[[1700000000000],[1.5]]}}]}}}`
+	result, _, err := runQueryDatasource(t, `{"datasourceUid":"prom","queries":[{"refId":"A"}]}`, response)
+	require.NoError(t, err)
+	require.False(t, result.IsError)
+	assert.Equal(t, "stat", result.StructuredContent.(*QueryDatasourceResult).Chart)
+
+	result, posted, err := runQueryDatasource(t, `{"datasourceUid":"prom","type":"stat","queries":[{"refId":"A"}]}`, response)
+	require.NoError(t, err)
+	assert.False(t, result.IsError)
+	assert.NotNil(t, posted)
+}
+
+// query_datasource posts through doDSQueryRaw, so --loki-enforced-matchers applies to it: dsquery in the default set
+// is no way around the enforcement (#1821).
+func TestQueryDatasourceAppliesLokiEnforcedMatchers(t *testing.T) {
+	var posted map[string]any
+	grafana := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/datasources/uid/logs":
+			_, _ = w.Write([]byte(`{"uid":"logs","name":"Loki","type":"loki"}`))
+		case "/api/ds/query":
+			body, _ := io.ReadAll(r.Body)
+			assert.NoError(t, json.Unmarshal(body, &posted))
+			_, _ = w.Write([]byte(dsQueryResponse))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(grafana.Close)
+	call := func(arguments string) (*mcp.CallToolResult, error) {
+		return QueryDatasource.Handler(enforceTestCtx(grafana, true), &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{
+			Name: "query_datasource", Arguments: json.RawMessage(arguments),
+		}})
+	}
+
+	_, err := call(`{"datasourceUid":"logs","queries":[{"refId":"A","expr":"{app=\"secret\"}"}]}`)
+	require.NoError(t, err)
+	require.NotNil(t, posted, "the query reached /api/ds/query")
+	expr := posted["queries"].([]any)[0].(map[string]any)["expr"].(string)
+	assert.Contains(t, expr, `agent_safe="true"`, "the enforced matcher is in the LogQL that Grafana gets")
+
+	// A Loki query that the matchers cannot go into is refused, not sent.
+	posted = nil
+	result, err := call(`{"datasourceUid":"logs","queries":[{"refId":"A","rawSql":"select 1"}]}`)
+	refused := err != nil || (result != nil && result.IsError)
+	assert.True(t, refused)
+	assert.Nil(t, posted)
+}
+
+func TestDatasourceExecutionParity(t *testing.T) {
+	const frames = `{"results":{"A":{"frames":[{"schema":{"refId":"A","fields":[{"name":"time","type":"time","typeInfo":{"frame":"time.Time"}},{"name":"value","type":"number","labels":{"job":"probe"},"typeInfo":{"frame":"float64"}}]},"data":{"values":[[1700000000000],[1.5]]}}]}}}`
+	for _, kind := range []string{"range", "instant"} {
+		t.Run(kind, func(t *testing.T) {
+			legacy, lp, err := runDatasourceTool(t, QueryPrometheus, fmt.Sprintf(`{"datasourceUid":"prom","expr":"up","queryType":%q,"startTime":"2023-11-14T21:13:20Z","endTime":"2023-11-14T22:13:20Z","stepSeconds":30}`, kind), frames)
+			require.NoError(t, err)
+			require.False(t, legacy.IsError)
+			actual, posted, err := runQueryDatasource(t, fmt.Sprintf(`{"datasourceUid":"prom","from":"1699996400000","to":"1700000000000","queries":[{"refId":"A","datasource":{"uid":"prom","type":"prometheus"},"expr":"up","instant":%t,"range":%t,"interval":"30s","intervalMs":30000,"maxDataPoints":11000}]}`, kind == "instant", kind == "range"), frames)
+			require.NoError(t, err)
+			require.False(t, actual.IsError)
+			require.Equal(t, lp["queries"], posted["queries"])
+			require.Equal(t, lp["to"], posted["to"])
+			if kind == "range" {
+				require.Equal(t, lp["from"], posted["from"])
+			}
+			require.Contains(t, legacy.Content[0].(*mcp.TextContent).Text, "1.5")
+			require.Contains(t, legacy.Content[0].(*mcp.TextContent).Text, "probe")
+			require.Contains(t, string(actual.StructuredContent.(*QueryDatasourceResult).Data.Results), "1.5")
+		})
+	}
+}
+
+func TestQueryDatasourceDirectReturnsValues(t *testing.T) {
+	args, err := os.ReadFile("testdata/direct-query/values-args.json")
+	require.NoError(t, err)
+	expected, err := os.ReadFile("testdata/direct-query/values-result.json")
+	require.NoError(t, err)
+	result, _, err := runDatasourceTool(t, queryDatasourceValues, string(args), string(expected))
+	require.NoError(t, err)
+	require.False(t, result.IsError)
+	require.Len(t, result.Content, 1)
+	require.JSONEq(t, string(expected), result.Content[0].(*mcp.TextContent).Text)
+	require.Nil(t, result.StructuredContent)
+}
+func TestInstantDatasourceQueryPreservesRangeMacro(t *testing.T) {
+	matchers, err := ParseEnforcedMatchers(`tenant="example"`)
+	require.NoError(t, err)
+	result, posted, err := runDatasourceTool(t, QueryDatasource,
+		`{"datasourceUid":"prom","from":"now-1h","to":"now","queries":[{"refId":"A","expr":"increase(requests_total[$__range])","instant":true}]}`,
+		dsQueryResponse, mcpgrafana.GrafanaConfig{PrometheusEnforcedMatchers: matchers})
+	require.NoError(t, err)
+	require.False(t, result.IsError)
+	expr := posted["queries"].([]any)[0].(map[string]any)["expr"]
+	require.Equal(t, `increase(requests_total{tenant="example"}[1h])`, expr)
+}
+
+func TestDirectDatasourcePreservesHTMLCharacters(t *testing.T) {
+	value := strings.Repeat("<>&", 2000)
+	response := `{"results":{"A":{"frames":[{"data":{"values":[["` + value + `"]]}}]}}}`
+	result, posted, err := runDatasourceTool(t, queryDatasourceValues, `{"datasourceUid":"prom","queries":[{"refId":"A","expr":"up"}]}`, response)
+	require.NoError(t, err)
+	require.False(t, result.IsError)
+	require.Contains(t, result.Content[0].(*mcp.TextContent).Text, value)
+	require.EqualValues(t, 20, posted["queries"].([]any)[0].(map[string]any)["maxDataPoints"])
+}
+
+func TestDirectDatasourceResultLimit(t *testing.T) {
+	result, _, err := runDatasourceTool(t, queryDatasourceValues, `{"datasourceUid":"prom","queries":[{"refId":"A","expr":"up"}]}`, strings.Repeat(" ", directResultBytes)+dsQueryResponse)
+	require.NoError(t, err)
+	require.True(t, result.IsError)
+	require.Contains(t, result.Content[0].(*mcp.TextContent).Text, "32768")
+}
+
+func TestDatasourceMatcherPolicyRefusesUnverifiedQueries(t *testing.T) {
+	matchers, err := ParseEnforcedMatchers(`tenant="example"`)
+	require.NoError(t, err)
+	for _, args := range []string{
+		`{"datasourceUid":"unknown","queries":[{"refId":"A","expr":"up"}]}`,
+		`{"datasourceUid":"prom","queries":[{"refId":"A"}]}`,
+	} {
+		result, posted, err := runDatasourceTool(t, QueryDatasource, args, dsQueryResponse, mcpgrafana.GrafanaConfig{PrometheusEnforcedMatchers: matchers})
+		require.True(t, err != nil || result.IsError)
+		require.Nil(t, posted)
+	}
+}
+
+func TestDatasourcePrometheusTiming(t *testing.T) {
+	matchers, err := ParseEnforcedMatchers(`tenant="example"`)
+	require.NoError(t, err)
+	for _, tc := range []struct{ interval, want string }{{"", "[1m]"}, {`,"interval":"1s"`, "[6s]"}, {`,"interval":"0s"`, "[1m]"}, {`,"interval":"$__rate_interval"`, "[1m]"}, {`,"interval":"$__interval"`, "[20s]"}, {`,"interval":"$__interval_ms"`, "[20s]"}, {`,"interval":"${__interval_ms}"`, "[20s]"}, {`,"interval":"1m"`, "[4m]"}, {`,"interval":"1d"`, "[4d]"}, {`,"interval":"<10m>"`, "[40m]"}, {`,"interval":"30"`, "[2m]"}} {
+		args := `{"datasourceUid":"prom","from":"now-1h","queries":[{"refId":"A","expr":"rate(x[$__rate_interval])","intervalMs":5000.5` + tc.interval + `}]}`
+		result, posted, err := runDatasourceTool(t, QueryDatasource, args, dsQueryResponse, mcpgrafana.GrafanaConfig{PrometheusEnforcedMatchers: matchers})
+		require.NoError(t, err)
+		require.False(t, result.IsError)
+		require.Contains(t, posted["queries"].([]any)[0].(map[string]any)["expr"], tc.want)
+	}
+	policy := mcpgrafana.GrafanaConfig{PrometheusGuardrailMode: "enforce", PrometheusGuardrailMaxPoints: 1000, PrometheusGuardrailMaxRange: 24 * time.Hour}
+	for _, tc := range []struct {
+		window, target string
+		blocked        bool
+	}{
+		{"1m", `"expr":"up","interval":"500ms","maxDataPoints":11000`, false},
+		{"3h", `"expr":"up","interval":"1s","intervalFactor":1000000`, false},
+		{"10m", `"expr":"up","interval":"500ms","maxDataPoints":11000`, true},
+		{"3h", `"expr":"up","intervalMs":3600000,"interval":"1s","maxDataPoints":11000`, true},
+		{"3h", `"expr":"up","intervalMs":1000,"interval":"1h","maxDataPoints":11000`, false},
+		{"30d", `"expr":"increase(x[$__range])","instant":true`, true},
+	} {
+		args := `{"datasourceUid":"prom","from":"now-` + tc.window + `","queries":[{"refId":"A",` + tc.target + `}]}`
+		result, posted, err := runDatasourceTool(t, QueryDatasource, args, dsQueryResponse, policy)
+		require.Equal(t, tc.blocked, err != nil || result.IsError)
+		require.Equal(t, tc.blocked, posted == nil)
+	}
+}
+
+func TestRestrictedPrometheusBatch(t *testing.T) {
+	restricted := saveListing{restricted: true}
+	matchers, err := ParseEnforcedMatchers(`tenant="example"`)
+	require.NoError(t, err)
+	for _, tool := range []mcpgrafana.Tool{newQueryDatasource(restricted), newDatasourceValues(restricted)} {
+		result, posted, err := runDatasourceTool(t, tool, `{"datasourceUid":"prom","queries":[{"refId":"A","expr":"up"}]}`, dsQueryResponse)
+		require.NoError(t, err)
+		require.False(t, result.IsError)
+		target := posted["queries"].([]any)[0].(map[string]any)
+		require.Equal(t, false, target["instant"])
+		require.Equal(t, true, target["range"])
+		require.Equal(t, map[string]any{"uid": "prom", "type": "prometheus"}, target["datasource"])
+		for _, uid := range []string{"sql", "custom", "cloud", "lookalike", "unknown"} {
+			result, posted, err := runDatasourceTool(t, tool, fmt.Sprintf(`{"datasourceUid":%q,"queries":[{"refId":"A","expr":"up"}]}`, uid), dsQueryResponse)
+			require.True(t, err != nil || result.IsError)
+			require.Nil(t, posted)
+		}
+		for _, uid := range []string{"vm", "cloud"} {
+			for _, cfg := range []mcpgrafana.GrafanaConfig{{}, {PrometheusEnforcedMatchers: matchers}} {
+				args := fmt.Sprintf(`{"datasourceUid":%q,"queries":[{"refId":"A","expr":"up"}]}`, uid)
+				result, posted, err := runDatasourceTool(t, tool, args, dsQueryResponse, cfg)
+				if err != nil {
+					require.ErrorContains(t, err, "read-only queries require a resolved Prometheus datasource")
+				} else {
+					require.True(t, result.IsError)
+					require.Contains(t, result.Content[0].(*mcp.TextContent).Text, "read-only queries require a resolved Prometheus datasource")
+				}
+				require.Nil(t, posted)
+			}
+		}
+		// A Grafana Prometheus flavor is accepted, keeps its own plugin type in the target, and gets the matchers.
+		for _, ds := range []string{`"datasource":{"uid":"amp"},`, `"datasource":{"uid":"amp","type":"prometheus"},`, `"datasource":{"uid":"amp","type":"grafana-amazonprometheus-datasource"},`, ``} {
+			result, posted, err := runDatasourceTool(t, tool, fmt.Sprintf(`{"datasourceUid":"amp","queries":[{"refId":"A",%s"expr":"up"}]}`, ds), dsQueryResponse,
+				mcpgrafana.GrafanaConfig{PrometheusEnforcedMatchers: matchers})
+			require.NoError(t, err)
+			require.False(t, result.IsError)
+			target := posted["queries"].([]any)[0].(map[string]any)
+			require.Equal(t, map[string]any{"uid": "amp", "type": "grafana-amazonprometheus-datasource"}, target["datasource"])
+			require.Equal(t, `up{tenant="example"}`, target["expr"])
+		}
+		result, posted, err = runDatasourceTool(t, tool, `{"datasourceUid":"amp","queries":[{"refId":"A","datasource":{"uid":"amp","type":"mysql"},"expr":"up"}]}`, dsQueryResponse)
+		require.True(t, err != nil || result.IsError)
+		require.Nil(t, posted)
+		result, posted, err = runDatasourceTool(t, tool,
+			`{"datasourceUid":"prom","queries":[{"refId":"A","expr":"up"},{"refId":"B","expr":"up("}]}`,
+			dsQueryResponse, mcpgrafana.GrafanaConfig{PrometheusGuardrailMode: "off"})
+		require.True(t, err != nil || result.IsError)
+		require.Nil(t, posted)
+		for _, mode := range []string{"off", "enforce"} {
+			cfg := mcpgrafana.GrafanaConfig{PrometheusGuardrailMode: mode, PrometheusEnforcedMatchers: matchers}
+			for _, kind := range []string{"instant", "range"} {
+				result, posted, err := runDatasourceTool(t, tool, fmt.Sprintf(`{"datasourceUid":"prom","from":"now-1m","queries":[{"refId":"A","expr":"up","%s":true}]}`, kind), dsQueryResponse, cfg)
+				require.NoError(t, err)
+				require.False(t, result.IsError)
+				require.Equal(t, `up{tenant="example"}`, posted["queries"].([]any)[0].(map[string]any)["expr"])
+			}
+			for _, extra := range []string{`"rawSql":"select 1"`, `"datasource":{"uid":"prom","type":"mysql"}`, `"queryType":"metadata"`} {
+				result, posted, err := runDatasourceTool(t, tool, fmt.Sprintf(`{"datasourceUid":"prom","queries":[{"refId":"A","expr":"up"},{"refId":"B","expr":"up",%s}]}`, extra), dsQueryResponse, cfg)
+				require.True(t, err != nil || result.IsError)
+				require.Nil(t, posted)
+			}
+		}
+	}
+}
+
+func TestLegacyPrometheusRangeConvertsEverySampleReturned(t *testing.T) {
+	const start = int64(1700000000000)
+	var times, values []int64
+	for i := int64(0); i < 61; i++ {
+		times = append(times, start+i*30000)
+		values = append(values, i)
+	}
+	columns, err := json.Marshal([][]int64{times, values})
+	require.NoError(t, err)
+	response := fmt.Sprintf(`{"results":{"A":{"frames":[{"schema":{"refId":"A","fields":[{"name":"time","type":"time","typeInfo":{"frame":"time.Time"}},{"name":"value","type":"number","labels":{"job":"probe"},"typeInfo":{"frame":"float64"}}]},"data":{"values":%s}}]}}}`, columns)
+	result, posted, err := runDatasourceTool(t, QueryPrometheus,
+		`{"datasourceUid":"prom","expr":"up","queryType":"range","startTime":"1700000000000","endTime":"1700001800000","stepSeconds":30}`, response)
+	require.NoError(t, err)
+	require.False(t, result.IsError)
+	target := posted["queries"].([]any)[0].(map[string]any)
+	require.EqualValues(t, 30000, target["intervalMs"])
+	direct, directPost, err := runDatasourceTool(t, queryDatasourceValues,
+		`{"datasourceUid":"prom","from":"1700000000000","to":"1700001800000","queries":[{"refId":"A","datasource":{"uid":"prom","type":"prometheus"},"expr":"up","range":true,"instant":false,"interval":"30s","intervalMs":30000,"maxDataPoints":11000}]}`, response)
+	require.NoError(t, err)
+	require.False(t, direct.IsError)
+	require.Equal(t, posted, directPost)
+	require.JSONEq(t, response, direct.Content[0].(*mcp.TextContent).Text)
+	var decoded struct {
+		Data []struct {
+			Metric map[string]string
+			Values [][]any
+		}
+	}
+	require.NoError(t, json.Unmarshal([]byte(result.Content[0].(*mcp.TextContent).Text), &decoded))
+	require.Len(t, decoded.Data, 1)
+	require.Equal(t, "probe", decoded.Data[0].Metric["job"])
+	require.Len(t, decoded.Data[0].Values, len(times))
+	for i, sample := range decoded.Data[0].Values {
+		require.Equal(t, []any{float64(times[i]) / 1000, fmt.Sprint(values[i])}, sample)
+	}
+}
+
+func TestLegacyPrometheusCloudMonitoringProject(t *testing.T) {
+	for _, tc := range []struct{ override, want string }{{"", "configured"}, {"other", "other"}} {
+		t.Run(tc.want, func(t *testing.T) {
+			result, posted, err := runDatasourceTool(t, QueryPrometheus, fmt.Sprintf(
+				`{"datasourceUid":"cloud","expr":"up","queryType":"instant","endTime":"1700000000000","projectName":%q}`, tc.override), dsQueryResponse)
+			require.NoError(t, err)
+			require.False(t, result.IsError)
+			target := posted["queries"].([]any)[0].(map[string]any)
+			require.Equal(t, tc.want, target["promQLQuery"].(map[string]any)["projectName"])
+			require.Equal(t, tc.want, target["timeSeriesList"].(map[string]any)["projectName"])
 		})
 	}
 }

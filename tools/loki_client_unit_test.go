@@ -5,6 +5,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
 	"github.com/grafana/grafana-plugin-sdk-go/data"
 	mcpgrafana "github.com/grafana/mcp-grafana/v2"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -167,6 +169,50 @@ func TestQueryLokiLogsPreservesNanosecondBounds(t *testing.T) {
 		lines = append(lines, e.Line)
 	}
 	assert.Equal(t, []string{"a-at-start", "a-inside"}, lines)
+}
+
+func TestQueryLokiLogsAcceptsReturnedTimestampBound(t *testing.T) {
+	server, payload := lokiQueryStub(
+		[2]string{"1705312800000000004", "a-newest"},
+		[2]string{"1705312800000000003", "a-boundary"},
+		[2]string{"1705312800000000002", "a-older"},
+		[2]string{"1705312800000000001", "a-oldest"},
+	)
+	t.Cleanup(server.Close)
+	ctx := enforceTestCtx(server, false)
+	call := func(args QueryLokiLogsParams) []LogEntry {
+		t.Helper()
+		raw, err := json.Marshal(args)
+		require.NoError(t, err)
+		result, err := QueryLokiLogs.Handler(ctx, &mcp.CallToolRequest{
+			Params: &mcp.CallToolParamsRaw{Name: "query_loki_logs", Arguments: raw},
+		})
+		require.NoError(t, err)
+		require.Len(t, result.Content, 1)
+		text := result.Content[0].(*mcp.TextContent).Text
+		require.False(t, result.IsError, text)
+		var page QueryLokiLogsResult
+		require.NoError(t, json.Unmarshal([]byte(text), &page))
+		return page.Data
+	}
+
+	args := QueryLokiLogsParams{
+		DatasourceUID: "loki", LogQL: `{app="a"}`, Direction: "backward", Limit: 2,
+		StartRFC3339: "2024-01-15T10:00:00Z", EndRFC3339: "2024-01-15T10:00:00.000000005Z",
+	}
+	first := call(args)
+	require.Len(t, first, 2)
+	assert.Equal(t, "1705312800000000003", first[1].Timestamp)
+
+	args.EndRFC3339 = first[1].Timestamp
+	next := call(args)
+
+	// Grafana's query API receives a widened millisecond range. The MCP
+	// tool still excludes the exact end timestamp inside that millisecond.
+	assert.Equal(t, "1705312800000", (*payload)["from"])
+	assert.Equal(t, "1705312800001", (*payload)["to"])
+	require.Len(t, next, 2)
+	assert.Equal(t, []string{"a-older", "a-oldest"}, []string{next[0].Line, next[1].Line})
 }
 
 // Loki applies maxLines to the widened range, so lines in the extra
@@ -389,6 +435,209 @@ func TestLokiFramesToResult_Metrics(t *testing.T) {
 	assert.Empty(t, empty.Entries)
 }
 
+// lokiToolResult runs the query_loki_logs tool against a Grafana stub
+// that answers /api/ds/query with frames.
+func lokiToolResult(t *testing.T, args string, frames ...*data.Frame) *mcp.CallToolResult {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/datasources/uid/loki":
+			_, _ = io.WriteString(w, `{"uid":"loki","type":"loki"}`)
+		case "/api/ds/query":
+			_ = json.NewEncoder(w).Encode(backend.QueryDataResponse{Responses: backend.Responses{
+				"A": backend.DataResponse{Frames: frames},
+			}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	result, err := QueryLokiLogs.Handler(enforceTestCtx(server, false), &mcp.CallToolRequest{
+		Params: &mcp.CallToolParamsRaw{Name: "query_loki_logs", Arguments: json.RawMessage(args)},
+	})
+	require.NoError(t, err)
+	require.Len(t, result.Content, 1)
+	return result
+}
+
+// callQueryLokiLogs returns the text of a successful query_loki_logs call.
+func callQueryLokiLogs(t *testing.T, args string, frames ...*data.Frame) string {
+	t.Helper()
+	result := lokiToolResult(t, args, frames...)
+	text := result.Content[0].(*mcp.TextContent).Text
+	require.False(t, result.IsError, text)
+	assert.Nil(t, result.StructuredContent)
+	return text
+}
+
+// testLokiLogFrame has two lines of stream app=a and one of app=b, newest first.
+func testLokiLogFrame() *data.Frame {
+	return data.NewFrame("",
+		data.NewField("labels", nil, []json.RawMessage{
+			json.RawMessage(`{"app":"a","trace_id":"t1","level":"error"}`),
+			json.RawMessage(`{"app":"b"}`),
+			json.RawMessage(`{"app":"a","trace_id":"t1","level":"error"}`),
+		}),
+		data.NewField("Time", nil, []time.Time{time.Unix(0, 0), time.Unix(0, 0), time.Unix(0, 0)}),
+		data.NewField("Line", nil, []string{"boom", "ok", "bang"}),
+		data.NewField("tsNs", nil, []string{"3000000000", "2000000000", "1000000000"}),
+		data.NewField("labelTypes", nil, []json.RawMessage{
+			json.RawMessage(`{"app":"I","trace_id":"S","level":"P"}`),
+			json.RawMessage(`{"app":"I"}`),
+			json.RawMessage(`{"app":"I","trace_id":"S","level":"P"}`),
+		}),
+	)
+}
+
+func testLokiMetricFrame() *data.Frame {
+	return data.NewFrame("",
+		data.NewField("Time", nil, []time.Time{time.UnixMilli(1000), time.UnixMilli(2500)}),
+		data.NewField("Value", data.Labels{"app": "a"}, []float64{3, 4.5}),
+	)
+}
+
+const (
+	testLokiTimeArgs = `"startRfc3339":"1970-01-01T00:00:00Z","endRfc3339":"1970-01-01T00:00:05Z"`
+	testLokiLogArgs  = `{"datasourceUid":"loki","logql":"{app=~\".+\"}",` + testLokiTimeArgs
+	testLokiRateArgs = `{"datasourceUid":"loki","logql":"sum by (app) (count_over_time({app=\"a\"}[1m]))",` + testLokiTimeArgs
+)
+
+// TestQueryLokiLogsDefaultFormatUnchanged pins the exact text of the default output.
+func TestQueryLokiLogsDefaultFormatUnchanged(t *testing.T) {
+	for _, tc := range []struct {
+		name, args, text string
+		frame            *data.Frame
+	}{
+		{
+			name:  "log",
+			args:  testLokiLogArgs + `}`,
+			frame: testLokiLogFrame(),
+			text: `{"data":[` +
+				`{"timestamp":"3000000000","line":"boom","labels":{"app":"a"},"structuredMetadata":{"trace_id":"t1"},"parsed":{"level":"error"}},` +
+				`{"timestamp":"2000000000","line":"ok","labels":{"app":"b"}},` +
+				`{"timestamp":"1000000000","line":"bang","labels":{"app":"a"},"structuredMetadata":{"trace_id":"t1"},"parsed":{"level":"error"}}],` +
+				`"metadata":{"linesReturned":3,"maxLinesAllowed":10,"resultsTruncated":false,"totalLinesScanned":null,` +
+				`"startTime":"1970-01-01T00:00:00Z","endTime":"1970-01-01T00:00:05Z"}}`,
+		},
+		{
+			name:  "metric",
+			args:  testLokiRateArgs + `}`,
+			frame: testLokiMetricFrame(),
+			text: `{"data":[{"values":[{"timestamp":"1.000","value":3},{"timestamp":"2.500","value":4.5}],"labels":{"app":"a"}}],` +
+				`"metadata":{"linesReturned":1,"maxLinesAllowed":10,"resultsTruncated":false,"totalLinesScanned":null,` +
+				`"startTime":"1970-01-01T00:00:00Z","endTime":"1970-01-01T00:00:05Z"}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.text, callQueryLokiLogs(t, tc.args, tc.frame))
+		})
+	}
+}
+
+func TestQueryLokiLogsFormatLokiStreams(t *testing.T) {
+	text := callQueryLokiLogs(t, testLokiLogArgs+`,"format":"loki"}`, testLokiLogFrame())
+	assert.JSONEq(t, `{"status":"success","data":{"resultType":"streams","result":[
+		{"stream":{"app":"a","trace_id":"t1","level":"error"},"values":[["3000000000","boom"],["1000000000","bang"]]},
+		{"stream":{"app":"b"},"values":[["2000000000","ok"]]}
+	]},"metadata":{"linesReturned":3,"maxLinesAllowed":10,"resultsTruncated":false,"totalLinesScanned":null,
+		"startTime":"1970-01-01T00:00:00Z","endTime":"1970-01-01T00:00:05Z"}}`, text)
+}
+
+func TestQueryLokiLogsFormatLokiTruncated(t *testing.T) {
+	text := callQueryLokiLogs(t, testLokiLogArgs+`,"format":"loki","limit":1}`, testLokiLogFrame())
+	assert.JSONEq(t, `{"status":"success","data":{"resultType":"streams","result":[
+		{"stream":{"app":"a","trace_id":"t1","level":"error"},"values":[["3000000000","boom"]]}
+	]},"metadata":{"linesReturned":1,"maxLinesAllowed":1,"resultsTruncated":true,"totalLinesScanned":null,
+		"startTime":"1970-01-01T00:00:00Z","endTime":"1970-01-01T00:00:05Z"}}`, text)
+}
+
+func TestQueryLokiLogsFormatLokiMetrics(t *testing.T) {
+	metadata := `"metadata":{"linesReturned":1,"maxLinesAllowed":10,"resultsTruncated":false,"totalLinesScanned":null,
+		"startTime":"1970-01-01T00:00:00Z","endTime":"1970-01-01T00:00:05Z"}`
+	for _, tc := range []struct {
+		queryType, data string
+	}{
+		{
+			queryType: "range",
+			data:      `{"resultType":"matrix","result":[{"metric":{"app":"a"},"values":[[1,"3"],[2.5,"4.5"]]}]}`,
+		},
+		{
+			queryType: "instant",
+			data:      `{"resultType":"vector","result":[{"metric":{"app":"a"},"value":[2.5,"4.5"]}]}`,
+		},
+	} {
+		t.Run(tc.queryType, func(t *testing.T) {
+			args := testLokiRateArgs + `,"format":"loki","queryType":"` + tc.queryType + `"}`
+			text := callQueryLokiLogs(t, args, testLokiMetricFrame())
+			assert.JSONEq(t, `{"status":"success","data":`+tc.data+`,`+metadata+`}`, text)
+		})
+	}
+}
+
+func TestQueryLokiLogsFormatLokiUnlabeledSeries(t *testing.T) {
+	frame := data.NewFrame("",
+		data.NewField("Time", nil, []time.Time{time.UnixMilli(1000)}),
+		data.NewField("Value", nil, []float64{0}),
+	)
+	args := `{"datasourceUid":"loki","logql":"vector(0)","format":"loki","queryType":"instant",` + testLokiTimeArgs + `}`
+	var got struct {
+		Data json.RawMessage `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(callQueryLokiLogs(t, args, frame)), &got))
+	assert.JSONEq(t, `{"resultType":"vector","result":[{"metric":{},"value":[1,"0"]}]}`, string(got.Data))
+}
+
+func TestQueryLokiLogsFormatLokiEmpty(t *testing.T) {
+	for _, tc := range []struct {
+		name, logql, queryType, resultType string
+	}{
+		{name: "log range", logql: `{app="a"} |= "x"`, queryType: "range", resultType: "streams"},
+		{name: "log instant", logql: `{app="a"}`, queryType: "instant", resultType: "streams"},
+		{name: "metric range", logql: `count_over_time({app="a"}[1m])`, queryType: "range", resultType: "matrix"},
+		{name: "metric instant", logql: `count_over_time({app="a"}[1m])`, queryType: "instant", resultType: "vector"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := fmt.Sprintf(`{"datasourceUid":"loki","logql":%q,"queryType":%q,"format":"loki",%s}`,
+				tc.logql, tc.queryType, testLokiTimeArgs)
+			var got struct {
+				Status string            `json:"status"`
+				Data   json.RawMessage   `json:"data"`
+				Hints  *EmptyResultHints `json:"hints"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(callQueryLokiLogs(t, args)), &got))
+			assert.Equal(t, "success", got.Status)
+			assert.JSONEq(t, `{"resultType":"`+tc.resultType+`","result":[]}`, string(got.Data))
+			assert.NotNil(t, got.Hints)
+		})
+	}
+}
+
+func TestQueryLokiLogsInvalidFormat(t *testing.T) {
+	result := lokiToolResult(t, testLokiLogArgs+`,"format":"json"}`)
+	assert.True(t, result.IsError)
+	assert.Equal(t, `invalid format "json": must be 'full', 'compact' or 'loki'`,
+		result.Content[0].(*mcp.TextContent).Text)
+}
+
+func TestIsLogQLLogQuery(t *testing.T) {
+	for logql, want := range map[string]bool{
+		`{app="a"}`:                              true,
+		` ({app="a"} |= "x")`:                    true,
+		"# note\n{app=\"a\"}":                    true,
+		`/* note */ {app="a"}`:                   true,
+		`count_over_time({app="a"}[1m])`:         false,
+		`(sum(rate({app="a"}[1m])))`:             false,
+		`sum by (app) (rate({app="a"}[1m])) > 1`: false,
+		`vector(0)`:                              false,
+		"# {app=\"a\"}\nvector(0)":               false,
+		`/* {app="a"}`:                           false,
+	} {
+		assert.Equal(t, want, isLogQLLogQuery(logql), logql)
+	}
+}
+
 func TestLokiClient_MakeRequest_SetsQueryTags(t *testing.T) {
 	var gotTags string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -487,4 +736,103 @@ func TestRunPanelQueryLokiKeepsMacroLikeVariableValue(t *testing.T) {
 	require.NoError(t, err)
 	q := (*payload)["queries"].([]interface{})[0].(map[string]interface{})
 	assert.Equal(t, `sum(count_over_time({app="$__auto"}[30s]))`, q["expr"])
+}
+
+func TestLokiNativeBackend_ListLabelValues_EscapesLabelName(t *testing.T) {
+	for _, tc := range []struct {
+		label    string
+		wantPath string
+	}{
+		{"service", "/loki/api/v1/label/service/values"},
+		{"a?b", "/loki/api/v1/label/a%3Fb/values"},
+		{"a#b", "/loki/api/v1/label/a%23b/values"},
+		{"a/b", "/loki/api/v1/label/a%2Fb/values"},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			var gotURI string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotURI = r.RequestURI
+				_, _ = w.Write([]byte(`{"status":"success","data":["x"]}`))
+			}))
+			defer server.Close()
+
+			b := &lokiNativeBackend{client: &Client{httpClient: server.Client(), baseURL: server.URL}}
+			_, err := b.ListLabelValues(context.Background(), tc.label, "", time.Time{}, time.Time{})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantPath, strings.SplitN(gotURI, "?", 2)[0])
+		})
+	}
+}
+
+func TestLokiNativeBackend_ListLabelValues_RejectsDotSegments(t *testing.T) {
+	b := &lokiNativeBackend{client: &Client{httpClient: http.DefaultClient, baseURL: "http://127.0.0.1:1"}}
+	for _, label := range []string{".", ".."} {
+		_, err := b.ListLabelValues(context.Background(), label, "", time.Time{}, time.Time{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid label name")
+	}
+}
+
+// query_loki_logs keeps its result inside the byte budget and says how to narrow the query.
+func TestQueryLokiLogsToolAppliesByteBudget(t *testing.T) {
+	long := strings.Repeat("y", 1400)
+	var rows [][2]string
+	for i := 100; i > 0; i-- {
+		rows = append(rows, [2]string{fmt.Sprintf("17053128000000%05d", i), "a" + long})
+	}
+	server, _ := lokiQueryStub(rows...)
+	defer server.Close()
+	ctx := enforceTestCtx(server, false)
+	args := QueryLokiLogsParams{
+		DatasourceUID: "loki", LogQL: `{app="a"}`, Limit: 100,
+		StartRFC3339: "2024-01-15T10:00:00Z", EndRFC3339: "2024-01-15T10:00:01Z",
+	}
+
+	full, err := queryLokiLogs(ctx, args)
+	require.NoError(t, err)
+	require.Len(t, full.Data, 100)
+	assert.False(t, full.Metadata.ResultsTruncated)
+
+	for _, format := range []string{"full", "compact", "loki"} {
+		t.Run(format, func(t *testing.T) {
+			args.Format = format
+			out, err := queryLokiLogsTool(ctx, args)
+			require.NoError(t, err)
+			b, err := json.Marshal(out)
+			require.NoError(t, err)
+			assert.True(t, json.Valid(b))
+			assert.Less(t, len(b), MaxLokiResponseBytes+4<<10, "result stays near the budget")
+
+			var got struct {
+				Hints    EmptyResultHints `json:"hints"`
+				Metadata QueryMetadata    `json:"metadata"`
+			}
+			require.NoError(t, json.Unmarshal(b, &got))
+			assert.True(t, got.Metadata.ResultsTruncated)
+			assert.Less(t, got.Metadata.LinesReturned, 100)
+			assert.Contains(t, got.Hints.Summary, "response budget")
+			assert.NotEmpty(t, got.Hints.SuggestedActions)
+		})
+	}
+}
+
+// A long line under the budget is clipped without saying the budget was hit.
+func TestQueryLokiLogsToolClipOnlyHint(t *testing.T) {
+	server, _ := lokiQueryStub(
+		[2]string{"1705312800000000002", strings.Repeat("z", 3000)},
+		[2]string{"1705312800000000001", "short"},
+	)
+	defer server.Close()
+	args := QueryLokiLogsParams{
+		DatasourceUID: "loki", LogQL: `{app="a"}`, Limit: 10,
+		StartRFC3339: "2024-01-15T10:00:00Z", EndRFC3339: "2024-01-15T10:00:01Z",
+	}
+	out, err := queryLokiLogsTool(enforceTestCtx(server, false), args)
+	require.NoError(t, err)
+	res := out.(*QueryLokiLogsResult)
+	assert.False(t, res.Metadata.ResultsTruncated)
+	assert.Equal(t, 1, res.Metadata.LinesClipped)
+	require.NotNil(t, res.Hints)
+	assert.NotContains(t, res.Hints.Summary, "budget")
+	assert.Contains(t, res.Hints.Summary, "clipped")
 }

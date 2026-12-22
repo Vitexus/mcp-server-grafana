@@ -3,6 +3,7 @@
 package tools
 
 import (
+	"context"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -1071,6 +1072,83 @@ func TestSubstituteGrafanaMacrosIntervalOptions(t *testing.T) {
 	}
 }
 
+// On the Prometheus path, $__interval is the step the query executes at, not
+// Grafana's calculateInterval value: that value is the range divided by the
+// max data points (floored at the datasource min interval), which is smaller
+// than the executor's step on short ranges, and a rate() window that small
+// holds too few samples and silently returns no data. Grafana's own backend
+// substitutes the step it actually runs. $__rate_interval is not the step and
+// stays as it was: it is still derived from the calculateInterval value, as
+// the 24h and 30d cases show (changing it is #1523's decision).
+func TestSubstituteGrafanaMacrosPrometheusExecutionStep(t *testing.T) {
+	start := time.Date(2024, 1, 15, 0, 0, 0, 0, time.UTC)
+	ctx := context.Background()
+	// With a 15s scrape, $__rate_interval is #1822's calculateRateInterval of
+	// the calculateInterval value, not of the substituted step: short ranges
+	// floor that value at the 15s min interval, so four scrapes win (1m);
+	// 24h calculates 15m (15m15s) and 30d calculates 6h (6h15s), even though
+	// $__interval itself is substituted with the 1m/5m execution step.
+	tests := []struct {
+		name string
+		span time.Duration
+		want string
+	}{
+		{"5m range", 5 * time.Minute, "sum(rate(http_requests_total[1m])) 60000 1m"},
+		{"10m range", 10 * time.Minute, "sum(rate(http_requests_total[1m])) 60000 1m"},
+		{"30m range", 30 * time.Minute, "sum(rate(http_requests_total[1m])) 60000 1m"},
+		{"1h range", time.Hour, "sum(rate(http_requests_total[1m])) 60000 1m"},
+		{"24h range", 24 * time.Hour, "sum(rate(http_requests_total[1m])) 60000 15m15s"},
+		{"30d range", 30 * 24 * time.Hour, "sum(rate(http_requests_total[5m])) 300000 6h15s"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Options as runPanelQuery builds them for a Prometheus panel:
+			// the datasource lower limit (15s scrape), then the executor's step.
+			options := intervalOptions{}.
+				withLowerLimit(newVariableInterpolator(nil, nil), "prometheus", map[string]interface{}{"timeInterval": "15s"}).
+				withExecutionStep(ctx, start, start.Add(tt.span))
+			got := substituteGrafanaMacros("sum(rate(http_requests_total[$__interval])) ${__interval_ms} $__rate_interval", start, start.Add(tt.span), options)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// A panel or datasource min interval above the execution step must win:
+// substituting the smaller step would put the rate() window below the
+// scrape interval, the same silent no-data failure the step substitution
+// exists to fix.
+func TestSubstituteGrafanaMacrosExecutionStepRespectsMinInterval(t *testing.T) {
+	start := time.Date(2024, 1, 15, 0, 0, 0, 0, time.UTC)
+	ctx := context.Background()
+	// sd2k's repro on PR #1688: panel interval "5m" over a 10m range;
+	// the execution step for that range is 1m.
+	options := intervalOptions{minInterval: "5m"}.
+		withLowerLimit(newVariableInterpolator(nil, nil), "prometheus", nil).
+		withExecutionStep(ctx, start, start.Add(10*time.Minute))
+	got := substituteGrafanaMacros("sum(rate(http_requests_total[$__interval])) ${__interval_ms} $__rate_interval", start, start.Add(10*time.Minute), options)
+	// $__rate_interval is #1822's calculateRateInterval of the
+	// calculateInterval value, which the panel's 5m min interval floors at
+	// 5m: 5m + 15s scrape = 5m15s.
+	assert.Equal(t, "sum(rate(http_requests_total[5m])) 300000 5m15s", got)
+}
+
+// A query Min step above the execution step must floor $__interval too:
+// Grafana treats the Min step as an absolute lower limit for the variable,
+// and the Min step is the scrape cadence $__rate_interval derives from, so
+// the executor's 1m step over an hour would leave a rate() window holding
+// at most one sample per 5m scrape — the same silent no-data failure.
+func TestSubstituteGrafanaMacrosExecutionStepRespectsMinStep(t *testing.T) {
+	start := time.Date(2024, 1, 15, 0, 0, 0, 0, time.UTC)
+	ctx := context.Background()
+	options := intervalOptions{minStep: "5m"}.
+		withLowerLimit(newVariableInterpolator(nil, nil), "prometheus", nil).
+		withExecutionStep(ctx, start, start.Add(time.Hour))
+	got := substituteGrafanaMacros("sum(rate(http_requests_total[$__interval])) ${__interval_ms} $__rate_interval", start, start.Add(time.Hour), options)
+	// $__rate_interval is unaffected: max(30s calculateInterval + 5m scrape,
+	// four 5m scrapes) = 20m.
+	assert.Equal(t, "sum(rate(http_requests_total[5m])) 300000 20m", got)
+}
+
 // Precedence follows SceneQueryRunner.prepareRequests: the panel's min interval,
 // else the datasource's (Prometheus timeInterval or 15s, SQL timeInterval or 1m).
 func TestIntervalOptionsLowerLimit(t *testing.T) {
@@ -1088,6 +1166,7 @@ func TestIntervalOptionsLowerLimit(t *testing.T) {
 		{"postgres default", "", "grafana-postgresql-datasource", nil, "1m"},
 		{"mysql time interval", "", "mysql", map[string]interface{}{"timeInterval": "5m"}, "5m"},
 		{"mssql default", "", "mssql", nil, "1m"},
+		{"elasticsearch time interval", "", "elasticsearch", map[string]interface{}{"timeInterval": "10s"}, "10s"},
 		{"loki has none", "", "loki", map[string]interface{}{"timeInterval": "30s"}, ""},
 		{"cloudwatch has none", "", "cloudwatch", nil, ""},
 		{"stackdriver is not prometheus", "", "stackdriver", nil, ""},
@@ -1097,7 +1176,54 @@ func TestIntervalOptionsLowerLimit(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := intervalOptions{maxDataPoints: 500, minInterval: tt.panelInterval}.withLowerLimit(interp, tt.dsType, tt.jsonData)
-			assert.Equal(t, intervalOptions{maxDataPoints: 500, minInterval: tt.want}, got)
+			assert.Equal(t, float64(500), got.maxDataPoints)
+			assert.Equal(t, tt.want, got.minInterval)
+		})
+	}
+}
+
+// $__rate_interval is calculateRateInterval of the Prometheus data source: the larger of the
+// interval plus one scrape and four scrapes. Wanted values are what Grafana 13.2.4 expanded
+// for the same panels through /api/ds/query. The panel's min interval only floors the
+// interval; the scrape is the query's Min step, else the data source's timeInterval, else 15s.
+func TestSubstituteGrafanaMacrosRateInterval(t *testing.T) {
+	start := time.Date(2024, 1, 15, 0, 0, 0, 0, time.UTC)
+	scrape1m := map[string]interface{}{"timeInterval": "1m"}
+	tests := []struct {
+		name          string
+		panelInterval string
+		minStep       string
+		dsType        string
+		jsonData      interface{}
+		points        float64
+		span          time.Duration
+		want          string
+	}{
+		{"15s scrape, short range", "", "", "prometheus", nil, 1000, time.Hour, "rate(x[1m]) 60000"},
+		{"15s scrape, interval above four scrapes", "", "", "prometheus", nil, 1000, 24 * time.Hour, "rate(x[1m15s]) 75000"},
+		{"15s scrape, 7d", "", "", "prometheus", nil, 1000, 7 * 24 * time.Hour, "rate(x[10m15s]) 615000"},
+		{"1m scrape, short range", "", "", "prometheus", scrape1m, 1000, time.Hour, "rate(x[4m]) 240000"},
+		{"1m scrape, 7d", "", "", "prometheus", scrape1m, 1000, 7 * 24 * time.Hour, "rate(x[11m]) 660000"},
+		{"panel 5m, 15s scrape", "5m", "", "prometheus", nil, 1000, time.Hour, "rate(x[5m15s]) 315000"},
+		{"panel 1m, 15s scrape", "1m", "", "prometheus", nil, 1000, 30 * time.Minute, "rate(x[1m15s]) 75000"},
+		{"panel 30s, 1m scrape", "30s", "", "prometheus", scrape1m, 1000, 30 * time.Minute, "rate(x[4m]) 240000"},
+		{"min step 2m beats 1m scrape", "", "2m", "prometheus", scrape1m, 1000, time.Hour, "rate(x[8m]) 480000"},
+		{"min step 30s beats 15s default", "", "30s", "prometheus", nil, 1000, time.Hour, "rate(x[2m]) 120000"},
+		{"min step in seconds", "", "30", "prometheus", nil, 1000, time.Hour, "rate(x[2m]) 120000"},
+		{"min step variable", "", "$step", "prometheus", nil, 1000, time.Hour, "rate(x[2m]) 120000"},
+		{"min step $__interval is the interval", "", "$__interval", "prometheus", nil, 1000, 24 * time.Hour, "rate(x[4m]) 240000"},
+		{"min step ${__interval} is the interval", "", "${__interval}", "prometheus", nil, 1000, 24 * time.Hour, "rate(x[4m]) 240000"},
+		{"min step $__rate_interval falls back", "", "$__rate_interval", "prometheus", scrape1m, 1000, time.Hour, "rate(x[4m]) 240000"},
+		{"unparsed min step falls back", "", ">30s", "prometheus", scrape1m, 1000, time.Hour, "rate(x[4m]) 240000"},
+		{"loki keeps 1m", "", "", "loki", nil, 1000, 7 * 24 * time.Hour, "rate(x[1m]) 60000"},
+		{"loki ignores min step", "", "2m", "loki", nil, 1000, time.Hour, "rate(x[1m]) 60000"},
+	}
+	interp := newVariableInterpolator(templateVariableValues{"step": {"30s"}}, nil)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			options := intervalOptions{maxDataPoints: tt.points, minInterval: tt.panelInterval, minStep: tt.minStep}.withLowerLimit(interp, tt.dsType, tt.jsonData)
+			got := substituteGrafanaMacros("rate(x[$__rate_interval]) ${__rate_interval_ms}", start, start.Add(tt.span), options)
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }

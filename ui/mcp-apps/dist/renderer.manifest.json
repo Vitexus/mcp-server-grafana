@@ -1,0 +1,9 @@
+{
+  "version": "0.27.0",
+  "sha256": "110d386a48aec153c014dd848cd274d675536db563eb50df45d4b54f0717824b",
+  "chartOptionsSha256": "f225564c32a78db98c53520f2080c923d9c01bb8859136822811fccb2d4d735b",
+  "contractVersion": "1.38.0",
+  "specVersions": [
+    1
+  ]
+}

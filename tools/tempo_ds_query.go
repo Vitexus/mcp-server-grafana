@@ -34,20 +34,7 @@ func useDSQuery(ctx context.Context, since [2]int) bool {
 // tempoTimeRange resolves optional start and end times, defaulting to the
 // past hour.
 func tempoTimeRange(start, end string) (time.Time, time.Time, error) {
-	to := time.Now()
-	from := to.Add(-time.Hour)
-	var err error
-	if start != "" {
-		if from, err = parseStartTime(start); err != nil {
-			return from, to, fmt.Errorf("invalid start time: %v", err)
-		}
-	}
-	if end != "" {
-		if to, err = parseEndTime(end); err != nil {
-			return from, to, fmt.Errorf("invalid end time: %v", err)
-		}
-	}
-	return from, to, nil
+	return resolveTimeRange(start, end)
 }
 
 // dsQuery runs one Tempo query through /api/ds/query and returns its frames.
@@ -90,12 +77,20 @@ type tempoSearchSpan struct {
 	Attributes  map[string]any `json:"attributes,omitempty"`
 }
 
+// tempoSearchMetrics is the job progress of a search, as Tempo reports it.
+type tempoSearchMetrics struct {
+	CompletedJobs float64 `json:"completedJobs"`
+	TotalJobs     float64 `json:"totalJobs"`
+}
+
 // tempoSearchFromFrames converts the frames of Grafana's "traces" table type:
 // a "Traces" frame with one row per trace, whose "nested" field holds a
 // "Spans" frame per matched span set. Each span set frame has a column per
-// returned attribute, so values keep their types. ok is false when there is
-// no "Traces" frame, which is what a metrics query returns.
-func tempoSearchFromFrames(frames data.Frames) (traces []tempoSearchTrace, ok bool, err error) {
+// returned attribute, so values keep their types. metrics comes from the
+// "Traces" frame's Meta.Custom and is zero when the datasource doesn't send it.
+// ok is false when there is no "Traces" frame, which is what a metrics query
+// returns.
+func tempoSearchFromFrames(frames data.Frames) (traces []tempoSearchTrace, metrics tempoSearchMetrics, ok bool, err error) {
 	var frame *data.Frame
 	for _, f := range frames {
 		if f.Name == "Traces" {
@@ -103,7 +98,15 @@ func tempoSearchFromFrames(frames data.Frames) (traces []tempoSearchTrace, ok bo
 		}
 	}
 	if frame == nil {
-		return nil, false, nil
+		return nil, metrics, false, nil
+	}
+	if frame.Meta != nil && frame.Meta.Custom != nil {
+		var custom struct {
+			Metrics tempoSearchMetrics `json:"metrics"`
+		}
+		if raw, err := json.Marshal(frame.Meta.Custom); err == nil && json.Unmarshal(raw, &custom) == nil {
+			metrics = custom.Metrics
+		}
 	}
 	traces = make([]tempoSearchTrace, 0, frame.Rows())
 	for row := 0; row < frame.Rows(); row++ {
@@ -119,7 +122,7 @@ func tempoSearchFromFrames(frames data.Frames) (traces []tempoSearchTrace, ok bo
 		var spanSets []*data.Frame
 		if nested, ok := frameValue(frame, "nested", row).(json.RawMessage); ok && len(nested) > 0 {
 			if err := json.Unmarshal(nested, &spanSets); err != nil {
-				return nil, true, fmt.Errorf("parsing span sets: %w", err)
+				return nil, metrics, true, fmt.Errorf("parsing span sets: %w", err)
 			}
 		}
 		for _, set := range spanSets {
@@ -148,7 +151,7 @@ func tempoSearchFromFrames(frames data.Frames) (traces []tempoSearchTrace, ok bo
 		}
 		traces = append(traces, trace)
 	}
-	return traces, true, nil
+	return traces, metrics, true, nil
 }
 
 // frameValue returns the concrete value of the named field at row, or nil.
@@ -530,6 +533,7 @@ func tempoTraceFromFrames(traceID string, frames data.Frames) (*tempoTrace, []Tr
 			Status:      traceStatus(&tracepb.Status{Code: code}, events),
 			Attributes:  displayAttrs,
 			Events:      events,
+			Links:       span.Links,
 		}
 		if addTraceSpanSize(&displaySize, d) != nil {
 			displayOK = false

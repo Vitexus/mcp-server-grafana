@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"sync/atomic"
 	"testing"
 )
@@ -336,6 +337,19 @@ func TestKubernetesClient_PathTraversal(t *testing.T) {
 		}
 	})
 
+	t.Run("Get rejects dot segments", func(t *testing.T) {
+		for _, name := range []string{".", ".."} {
+			_, err := client.Get(context.Background(), testDashboardDesc, "default", name)
+			if _, ok := err.(*KubernetesAPIError); ok || err == nil {
+				t.Errorf("expected validation error for name %q, got %v", name, err)
+			}
+			_, err = client.Get(context.Background(), testDashboardDesc, name, "my-dash")
+			if _, ok := err.(*KubernetesAPIError); ok || err == nil {
+				t.Errorf("expected validation error for namespace %q, got %v", name, err)
+			}
+		}
+	})
+
 	t.Run("Get allows valid names", func(t *testing.T) {
 		// This will 404 but should not return a validation error.
 		_, err := client.Get(context.Background(), testDashboardDesc, "default", "my-dashboard")
@@ -350,6 +364,42 @@ func TestKubernetesClient_PathTraversal(t *testing.T) {
 			t.Errorf("StatusCode = %d, want 404", apiErr.StatusCode)
 		}
 	})
+}
+
+func TestKubernetesClient_EscapesPathSegments(t *testing.T) {
+	var capturedPath, capturedQuery string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedPath = r.URL.EscapedPath()
+		capturedQuery = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{})
+	}))
+	defer ts.Close()
+
+	client := &KubernetesClient{
+		BaseURL:    ts.URL,
+		HTTPClient: ts.Client(),
+	}
+
+	for _, name := range []string{"x?limit=1", "a#b", "a b"} {
+		t.Run(name, func(t *testing.T) {
+			wantPath := "/apis/dashboard.grafana.app/v2beta1/namespaces/org%231/dashboards/" + url.PathEscape(name)
+
+			if _, err := client.Get(context.Background(), testDashboardDesc, "org#1", name); err != nil {
+				t.Fatalf("Get() error: %v", err)
+			}
+			if capturedPath != wantPath || capturedQuery != "" {
+				t.Errorf("Get request = %q?%q, want %q", capturedPath, capturedQuery, wantPath)
+			}
+
+			if _, err := client.Update(context.Background(), testDashboardDesc, "org#1", name, map[string]interface{}{}); err != nil {
+				t.Fatalf("Update() error: %v", err)
+			}
+			if capturedPath != wantPath || capturedQuery != "" {
+				t.Errorf("Update request = %q?%q, want %q", capturedPath, capturedQuery, wantPath)
+			}
+		})
+	}
 }
 
 func TestKubernetesClient_AuthAPIKey(t *testing.T) {
@@ -542,6 +592,34 @@ func TestKubernetesClient_Update(t *testing.T) {
 	}
 	if want := "/apis/dashboard.grafana.app/v2beta1/namespaces/default/dashboards/my-dash"; gotPath != want {
 		t.Errorf("path = %q, want %q", gotPath, want)
+	}
+}
+
+func TestKubernetesClient_WriteOptions(t *testing.T) {
+	var gotQueries []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQueries = append(gotQueries, r.URL.RawQuery)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"metadata":{"name":"d"}}`))
+	}))
+	defer ts.Close()
+
+	client := &KubernetesClient{BaseURL: ts.URL, HTTPClient: ts.Client()}
+	obj := map[string]interface{}{"metadata": map[string]interface{}{"name": "d"}}
+	ctx := context.Background()
+	if _, err := client.Create(ctx, testDashboardDesc, "default", obj); err != nil {
+		t.Fatalf("Create() error: %v", err)
+	}
+	if _, err := client.Create(ctx, testDashboardDesc, "default", obj, WithFieldValidation("Ignore")); err != nil {
+		t.Fatalf("Create() error: %v", err)
+	}
+	if _, err := client.Update(ctx, testDashboardDesc, "default", "d", obj, WithFieldValidation("Ignore")); err != nil {
+		t.Fatalf("Update() error: %v", err)
+	}
+
+	want := []string{"", "fieldValidation=Ignore", "fieldValidation=Ignore"}
+	if !slices.Equal(gotQueries, want) {
+		t.Errorf("queries = %q, want %q", gotQueries, want)
 	}
 }
 

@@ -21,7 +21,7 @@ type GenerateDeeplinkParams struct {
 	DatasourceUID       *string                      `json:"datasourceUid,omitempty" jsonschema:"description=Datasource UID (required for explore type)"`
 	PanelID             *int                         `json:"panelId,omitempty" jsonschema:"description=Panel ID (required for panel type)"`
 	Queries             []map[string]interface{}     `json:"queries,omitempty" jsonschema:"description=List of query objects for explore links (e.g. [{\"refId\":\"A\"\\,\"expr\":\"up\"}])"`
-	QueryParams         map[string]string            `json:"queryParams,omitempty" jsonschema:"description=Additional URL query parameters (for dashboard/panel types)"`
+	QueryParams         map[string]StringOrSlice     `json:"queryParams,omitempty" jsonschema:"description=Additional URL query parameters (for dashboard/panel types). Values can be a single string or an array of strings; an array repeats the parameter once per value\\, for multi-value variables (e.g. {\"var-instance\": [\"server1\"\\, \"server2\"]})"`
 	TimeRange           *TimeRange                   `json:"timeRange,omitempty" jsonschema:"description=Time range for the link"`
 	Shorten             bool                         `json:"shorten,omitempty" jsonschema:"description=If true\\, try to shorten the generated URL to /goto/<uid>. If shortening fails\\, an error containing the full deeplink is returned."`
 }
@@ -157,10 +157,14 @@ func generateDeeplinkWithMode(ctx context.Context, args GenerateDeeplinkParams, 
 			separator = "&"
 		}
 		additionalParams := url.Values{}
-		for key, value := range args.QueryParams {
-			additionalParams.Set(key, value)
+		for key, values := range args.QueryParams {
+			for _, v := range values {
+				additionalParams.Add(key, v)
+			}
 		}
-		deeplink = fmt.Sprintf("%s%s%s", deeplink, separator, additionalParams.Encode())
+		if encoded := additionalParams.Encode(); encoded != "" {
+			deeplink = fmt.Sprintf("%s%s%s", deeplink, separator, encoded)
+		}
 	}
 
 	if !args.Shorten {
@@ -346,7 +350,12 @@ func buildDashboardTargetURL(baseURL string, dashboardUID *string, preview *Deep
 	case !hasUID && preview == nil:
 		return "", fmt.Errorf("either dashboardUid or provisioningPreview must be set")
 	case hasUID:
-		return fmt.Sprintf("%s/d/%s", baseURL, *dashboardUID), nil
+		// PathEscape keeps "/", "?" and "#" inside the UID's path segment but
+		// leaves "." and ".." alone, which would address another page.
+		if *dashboardUID == "." || *dashboardUID == ".." {
+			return "", fmt.Errorf("invalid dashboardUid %q", *dashboardUID)
+		}
+		return fmt.Sprintf("%s/d/%s", baseURL, url.PathEscape(*dashboardUID)), nil
 	}
 
 	// url.PathEscape doesn't touch `..` (dots are valid path chars), so the
