@@ -10,6 +10,16 @@ Files: debian/*
 Copyright: 2026 Vítězslav Dvořák <info@vitexsoftware.cz>
 License: Apache-2.0
 
+Files: debian/grafana.svg
+Copyright: Grafana Labs
+License: trademark
+Comment: Grafana logo (source: https://grafana.com/), installed as
+ mcp-server-grafana-service.svg. "Grafana" and its logo are trademarks of
+ Grafana Labs, used only to identify the service this server connects to.
+
+License: trademark
+ The logo is a trademark of its owner. No trademark rights are granted.
+
 License: Apache-2.0
  Licensed under the Apache License, Version 2.0 (the "License"); you may not
  use this file except in compliance with the License. You may obtain a copy of

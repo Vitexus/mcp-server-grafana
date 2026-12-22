@@ -31,7 +31,8 @@ override_dh_auto_test:
 override_dh_auto_install:
 	install -D -m 0755 debian/build/mcp-grafana debian/mcp-server-grafana/usr/lib/mcp-server-grafana/mcp-grafana
 	install -D -m 0755 debian/mcp-server-grafana.sh debian/mcp-server-grafana/usr/bin/mcp-server-grafana
-	install -D -m 0644 assets/icon.png debian/mcp-server-grafana/usr/share/icons/hicolor/180x180/apps/cz.vitexsoftware.mcp-server-grafana.png
+	install -D -m 0644 debian/mcprack-mcp-server-grafana.svg debian/mcp-server-grafana/usr/share/icons/hicolor/scalable/apps/mcp-server-grafana.svg
+	install -D -m 0644 debian/grafana.svg debian/mcp-server-grafana/usr/share/icons/hicolor/scalable/apps/mcp-server-grafana-service.svg
 
 override_dh_dwz:
 

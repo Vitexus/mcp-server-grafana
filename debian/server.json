@@ -79,6 +79,7 @@
     "io.modelcontextprotocol.registry/publisher-provided": {
       "cz.vitexsoftware.mcp": {
         "uuid": "6afd319e-2bc6-4851-b862-7983c7634708",
+        "serviceIcon": "mcp-server-grafana-service",
         "author": {
           "name": "Vítězslav Dvořák",
           "url": "https://github.com/VitexSoftware"

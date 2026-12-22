@@ -9,7 +9,7 @@
   <description>
     <p>Model Context Protocol server giving AI assistants access to Grafana: dashboards, Prometheus and Loki queries, alert rules, incidents and annotations. Packaged build of the upstream grafana/mcp-grafana project.</p>
   </description>
-  <icon type="stock">cz.vitexsoftware.mcp-server-grafana</icon>
+  <icon type="stock">mcp-server-grafana</icon>
   <url type="homepage">https://github.com/grafana/mcp-grafana</url>
   <url type="vcs-browser">https://github.com/Vitexus/mcp-server-grafana</url>
   <url type="bugtracker">https://github.com/Vitexus/mcp-server-grafana/issues</url>
